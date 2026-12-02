@@ -1,204 +1,185 @@
-"""Temporal activities — invoke agent via GW with SA auth.
+"""Temporal activities: run the agent in this pod as the owner, with the SA token.
 
-Split activity pattern for granular retry and future HITL:
-  - submit_agent_invoke: POST /invoke → returns thread_id + run_id
-  - poll_agent_status: GET /runs/{run_id} → returns status
-  - get_agent_result: GET /threads/{id}/state → returns AI response
-  - update_thread_status: PATCH thread metadata with workflow_status
+Each activity opens its own short-lived session. Identity failures pause the
+schedule and fail the run without retry.
 """
 
 from __future__ import annotations
 
-import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
+import structlog
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from deep_agent.temporal.client import get_auth_provider
-from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.constants import LOOPBACK_HTTP_TIMEOUT_SECONDS
+from deep_agent.temporal.identity.entities import RunReference
+from deep_agent.temporal.identity.errors import IdentityError
+from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.models import (
     AgentCall,
     PollInput,
     PollResult,
     ResultInput,
+    RunAuth,
     StatusUpdateInput,
     StepResponse,
     SubmitResult,
 )
 
-_POLL_INTERVAL_S = 5
+logger = structlog.get_logger()
+
+ASSISTANT_ID = "agent"
+_NON_RETRYABLE_HTTP = (401, 403, 404)
 
 
-async def _build_gw_client_and_headers(
-    timeout: int,
-) -> tuple[httpx.AsyncClient, dict[str, str], str]:
-    """Build httpx client, auth headers, and GW base URL.
+def _loopback_url() -> str:
+    return f"http://127.0.0.1:{identity.settings.agent_port}"
 
-    Each call refreshes auth headers independently so split activities
-    never use stale tokens across long poll loops.
-    """
-    gw = temporal_config.gateway_url
-    auth = get_auth_provider()
-    gw_headers = await auth.gw_headers()
-    gw_headers["Origin"] = gw
 
-    client = httpx.AsyncClient(
-        timeout=timeout,
-        follow_redirects=True,
-        verify=temporal_config.ssl_verify,
-    )
+async def _pause_schedule(schedule_id: str, reason: str) -> None:
+    """Pause the schedule so it stops failing on every tick."""
+    if not schedule_id:
+        return
+    from deep_agent.temporal.client import get_temporal_client
 
-    if not auth.enabled:
-        sa_username = temporal_config.sa_username
-        login_resp = await client.post(
-            f"{gw}/auth/dev/login",
-            headers={"Content-Type": "application/json", "Origin": gw},
-            json={
-                "email": f"{sa_username}@redhat.com",
-                "name": sa_username,
-                "sub": sa_username,
-            },
+    try:
+        client = await get_temporal_client()
+        await client.get_schedule_handle(schedule_id).pause(note=reason)
+        logger.warning(
+            "schedule_paused_auth_failure", schedule_id=schedule_id, reason=reason
         )
-        login_resp.raise_for_status()
-        gw_headers = {"Content-Type": "application/json", "Origin": gw}
-
-    return client, gw_headers, gw
+    except Exception:
+        logger.exception("schedule_pause_failed", schedule_id=schedule_id)
 
 
-def _agent_base_url(gw: str, environment: str, org: str, agent: str) -> str:
-    """Build the GW agent API base URL."""
-    return f"{gw}/api/engine/v1/agents/{environment}/{org}/{agent}"
+@asynccontextmanager
+async def _agent(
+    auth: RunAuth, timeout: int = LOOPBACK_HTTP_TIMEOUT_SECONDS
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Client for this pod's Aegra, authenticated as owner + SA."""
+    try:
+        async with identity.run_identity.headers(
+            auth.owner, auth.service_account
+        ) as headers:
+            async with httpx.AsyncClient(
+                base_url=_loopback_url(), headers=headers, timeout=timeout
+            ) as client:
+                yield client
+    except IdentityError as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        await _pause_schedule(auth.schedule_id, reason)
+        raise ApplicationError(
+            reason, type=type(exc).__name__, non_retryable=True
+        ) from None
 
 
-# ---------------------------------------------------------------------------
-# Split activities — submit / poll / get_result / update_status
-# ---------------------------------------------------------------------------
+def _raise_for_status(resp: httpx.Response, what: str) -> None:
+    if resp.is_success:
+        return
+    raise ApplicationError(
+        f"{what} failed with HTTP {resp.status_code}",
+        non_retryable=resp.status_code in _NON_RETRYABLE_HTTP,
+    )
 
 
 @activity.defn
 async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
-    """POST /invoke (async) — returns thread_id + run_id."""
-    client, gw_headers, gw = await _build_gw_client_and_headers(call.timeout + 30)
-
-    activity.logger.info(
-        "Submitting invoke",
-        extra={"agent": f"{call.org}/{call.agent}", "gw": gw},
+    """Create the owner's thread and start a run. Safe to retry."""
+    info = activity.info()
+    run_ref = RunReference(
+        schedule_id=call.auth.schedule_id,
+        workflow_id=info.workflow_id,
+        workflow_run_id=info.workflow_run_id,
+        step_id=call.step_id,
+    )
+    thread_id = ScheduledRunIdentity.thread_id(run_ref)
+    metadata = ScheduledRunIdentity.thread_metadata(
+        call.auth.owner, call.auth.service_account, run_ref
     )
 
-    base = _agent_base_url(gw, call.environment, call.org, call.agent)
-    sa_username = call.service_account or temporal_config.sa_username
-
-    async with client:
+    async with _agent(call.auth) as client:
         resp = await client.post(
-            f"{base}/invoke",
-            headers=gw_headers,
+            "/threads",
             json={
-                "message": call.message,
-                "async": True,
-                "auto_approve": True,
-                "consent_accepted": True,
-                "max_approvals": 250,
-                "timeout": call.timeout,
-                "metadata": {
-                    "user_identity": sa_username,
-                    "source": "temporal_workflow",
-                },
+                "thread_id": thread_id,
+                "if_exists": "do_nothing",
+                "metadata": metadata,
             },
         )
-        resp.raise_for_status()
-        invoke_data = resp.json()
+        _raise_for_status(resp, "Thread create")
 
-    thread_id = invoke_data.get("thread_id", "")
-    run_id = invoke_data.get("run_id", "")
-    if not thread_id or not run_id:
-        raise ApplicationError(
-            f"Missing thread_id or run_id in invoke response: {invoke_data}"
-        )
+        # On retry, reuse the run already started on this thread.
+        existing = await client.get(f"/threads/{thread_id}/runs")
+        runs = existing.json() if existing.is_success else []
+        if runs:
+            run_id = runs[0]["run_id"]
+        else:
+            resp = await client.post(
+                f"/threads/{thread_id}/runs",
+                json={
+                    "assistant_id": ASSISTANT_ID,
+                    "input": {"messages": [{"role": "human", "content": call.message}]},
+                    "metadata": metadata,
+                },
+            )
+            _raise_for_status(resp, "Run create")
+            run_id = resp.json()["run_id"]
 
     activity.logger.info(
-        "Invoke submitted",
-        extra={"thread_id": thread_id, "run_id": run_id},
+        "Scheduled run submitted", extra={"thread_id": thread_id, "run_id": run_id}
     )
-
-    return SubmitResult(thread_id=thread_id, run_id=run_id, invoke_data=invoke_data)
+    return SubmitResult(thread_id=thread_id, run_id=run_id)
 
 
 @activity.defn
 async def poll_agent_status(poll_input: PollInput) -> PollResult:
-    """GET /runs/{run_id} — returns current status."""
-    client, gw_headers, gw = await _build_gw_client_and_headers(30)
-
-    base = _agent_base_url(gw, poll_input.environment, poll_input.org, poll_input.agent)
-    poll_url = f"{base}/threads/{poll_input.thread_id}/runs/{poll_input.run_id}"
-
-    async with client:
-        resp = await client.get(poll_url, headers=gw_headers)
-        if resp.status_code != 200:
-            raise ApplicationError(
-                f"Poll failed with HTTP {resp.status_code}",
-                non_retryable=resp.status_code in (401, 403, 404),
-            )
-
+    """Current run status."""
+    async with _agent(poll_input.auth) as client:
+        resp = await client.get(
+            f"/threads/{poll_input.thread_id}/runs/{poll_input.run_id}"
+        )
+        _raise_for_status(resp, "Poll")
         run_data = resp.json()
-
-    return PollResult(
-        status=run_data.get("status", "unknown"),
-        run_data=run_data,
-    )
+    return PollResult(status=run_data.get("status", "unknown"), run_data=run_data)
 
 
 @activity.defn
 async def get_agent_result(result_input: ResultInput) -> StepResponse:
-    """GET /threads/{id}/state — returns AI response."""
-    client, gw_headers, gw = await _build_gw_client_and_headers(30)
+    """Last AI message in the thread."""
+    async with _agent(result_input.auth) as client:
+        resp = await client.get(f"/threads/{result_input.thread_id}/state")
 
-    base = _agent_base_url(
-        gw, result_input.environment, result_input.org, result_input.agent
-    )
-    state_url = f"{base}/threads/{result_input.thread_id}/state"
-
-    async with client:
-        state_resp = await client.get(state_url, headers=gw_headers)
-
-    if state_resp.status_code != 200:
+    if not resp.is_success:
         return StepResponse(
             step_id=result_input.agent,
-            output="",
-            error=f"State fetch failed (HTTP {state_resp.status_code})",
+            error=f"State fetch failed (HTTP {resp.status_code})",
         )
 
-    output = ""
-    messages = state_resp.json().get("values", {}).get("messages", [])
+    state = resp.json()
+    messages = state.get("values", {}).get("messages", [])
     ai_msgs = [m for m in messages if isinstance(m, dict) and m.get("type") == "ai"]
+    output = ""
     if ai_msgs:
         content = ai_msgs[-1].get("content", "")
         output = content if isinstance(content, str) else str(content)
-
     return StepResponse(
-        step_id=result_input.agent,
-        output=output or "Agent completed",
-        raw=state_resp.json(),
+        step_id=result_input.agent, output=output or "Agent completed", raw=state
     )
 
 
 @activity.defn
 async def update_thread_status(update: StatusUpdateInput) -> None:
-    """PATCH thread metadata with workflow_status (success/failed)."""
-    auth = get_auth_provider()
-    headers = await auth.gw_headers()
-    headers["Content-Type"] = "application/json"
-
-    async with httpx.AsyncClient(
-        timeout=10, verify=temporal_config.ssl_verify
-    ) as client:
+    """Set ``workflow_status`` in thread metadata."""
+    async with _agent(update.auth) as client:
         resp = await client.patch(
-            f"http://localhost:{os.environ.get('AGENT_PORT', '5002')}/threads/{update.thread_id}",
-            headers=headers,
+            f"/threads/{update.thread_id}",
             json={"metadata": {"workflow_status": update.workflow_status}},
         )
-
-    if resp.status_code == 200:
+    if resp.is_success:
         activity.logger.info(
             "Thread status updated",
             extra={

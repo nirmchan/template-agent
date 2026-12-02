@@ -4,16 +4,27 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from deep_agent.temporal.identity.entities import Owner
+
+
+class RunAuth(BaseModel):
+    """Owner and SA for a scheduled run. No secrets: tokens are fetched per activity."""
+
+    owner: Owner
+    service_account: str
+    schedule_id: str = ""
+
 
 class AgentCall(BaseModel):
-    """Input for invoking an agent via Gateway."""
+    """Input for one agent step of a scheduled run."""
 
     agent: str
     org: str = "aurora"
     environment: str = "preprod"
     message: str
     timeout: int = 300
-    service_account: str = ""
+    step_id: str = "invoke"
+    auth: RunAuth
 
 
 class StepResponse(BaseModel):
@@ -37,6 +48,7 @@ class SubmitResult(BaseModel):
 class PollInput(BaseModel):
     """Input for polling agent run status."""
 
+    auth: RunAuth
     agent: str
     org: str = "aurora"
     environment: str = "preprod"
@@ -54,6 +66,7 @@ class PollResult(BaseModel):
 class ResultInput(BaseModel):
     """Input for getting agent result."""
 
+    auth: RunAuth
     agent: str
     org: str = "aurora"
     environment: str = "preprod"
@@ -63,6 +76,7 @@ class ResultInput(BaseModel):
 class StatusUpdateInput(BaseModel):
     """Input for updating thread metadata with workflow status."""
 
+    auth: RunAuth
     thread_id: str
     workflow_status: str
 

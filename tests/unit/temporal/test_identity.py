@@ -13,10 +13,15 @@ from deep_agent.temporal.identity.broker import (
     SlidingWindowRateLimiter,
 )
 from deep_agent.temporal.identity.cipher import CredentialCipher
+from deep_agent.temporal.identity.constants import (
+    DELEGATION_HEADER,
+)
+from deep_agent.temporal.identity.delegation import DelegationRegistry
 from deep_agent.temporal.identity.entities import (
     AgentNamespace,
     Caller,
     Owner,
+    RunReference,
     SACredentials,
     ServiceAccountRecord,
     TokenBundle,
@@ -34,6 +39,7 @@ from deep_agent.temporal.identity.errors import (
     TestConnectionFailed,
     VaultAccessDenied,
 )
+from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.identity.vault import LocalVault
 from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
 
@@ -443,6 +449,124 @@ class TestScheduleAuthorizer:
             pytest.raises(AccessDenied),
         ):
             await CallerResolver().resolve(request)
+
+
+# ── Delegation ───────────────────────────────────────────────────────────────
+
+
+class TestDelegationRegistry:
+    def test_issue_resolve_revoke(self):
+        registry = DelegationRegistry()
+        ticket = registry.issue({"identity": "alice-sub"})
+        assert registry.resolve(ticket) == {"identity": "alice-sub"}
+        registry.revoke(ticket)
+        with pytest.raises(PermissionError):
+            registry.resolve(ticket)
+
+    def test_unknown_and_expired_tickets_rejected(self):
+        registry = DelegationRegistry(ttl_seconds=0)
+        ticket = registry.issue({"identity": "alice-sub"})
+        with pytest.raises(PermissionError):
+            registry.resolve(ticket)
+        with pytest.raises(PermissionError):
+            registry.resolve("forged")
+
+    def test_resolve_returns_copy(self):
+        registry = DelegationRegistry()
+        ticket = registry.issue({"identity": "alice-sub"})
+        registry.resolve(ticket)["identity"] = "mallory"
+        assert registry.resolve(ticket)["identity"] == "alice-sub"
+
+
+class TestScheduledRunIdentity:
+    async def test_user_is_owner_with_sa_token(self):
+        with patch(
+            "deep_agent.aegra.auth._resolve_ldap_role",
+            AsyncMock(return_value="builders"),
+        ):
+            user = await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
+        assert user["identity"] == "alice-sub"  # → ThreadORM.user_id
+        assert user["email"] == "alice@redhat.com"
+        assert user["access_token"] == "sa-at"  # → MCP/model + personalization
+        assert user["actor"] == "team-bot"
+        assert user["ldap_role"] == "builders"
+
+    async def test_owner_no_longer_developer_fails(self):
+        from deep_agent.temporal.identity.errors import DeveloperAccessRequired
+
+        with (
+            patch(
+                "deep_agent.aegra.auth._resolve_ldap_role",
+                AsyncMock(return_value="users"),
+            ),
+            pytest.raises(DeveloperAccessRequired),
+        ):
+            await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
+
+    async def test_owner_lost_access_fails(self):
+        with (
+            patch(
+                "deep_agent.aegra.auth._resolve_ldap_role",
+                AsyncMock(return_value="denied"),
+            ),
+            pytest.raises(AccessDenied),
+        ):
+            await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
+
+    async def test_headers_ticket_revoked_after_block(self):
+        registry = DelegationRegistry()
+        broker = MagicMock()
+        broker.get_token = AsyncMock(return_value=_bundle())
+        run_identity = ScheduledRunIdentity(broker, registry)
+        with patch(
+            "deep_agent.aegra.auth._resolve_ldap_role", AsyncMock(return_value=None)
+        ):
+            async with run_identity.headers(ALICE, "team-bot") as headers:
+                ticket = headers[DELEGATION_HEADER]
+                assert registry.resolve(ticket)["identity"] == "alice-sub"
+        with pytest.raises(PermissionError):
+            registry.resolve(ticket)
+
+    def test_thread_id_is_deterministic_per_run_and_step(self):
+        ref = RunReference("sched-a", "wf-a", "run-1", "invoke")
+        same = ScheduledRunIdentity.thread_id(ref)
+        assert same == ScheduledRunIdentity.thread_id(ref)
+        assert same != ScheduledRunIdentity.thread_id(
+            RunReference("sched-a", "wf-a", "run-2", "invoke")
+        )
+
+    def test_thread_metadata(self):
+        ref = RunReference("sched-a", "wf-a", "run-1", "invoke")
+        meta = ScheduledRunIdentity.thread_metadata(ALICE, "team-bot", ref)
+        assert meta == {
+            "user_identity": "alice",
+            "owner": "alice-sub",
+            "source": "schedule",
+            "actor": "team-bot",
+            "schedule_id": "sched-a",
+            "workflow_run_id": "run-1",
+        }
+
+
+class TestAuthPyDelegationBranch:
+    async def test_ticket_resolves_to_owner_user(self):
+        from deep_agent.aegra.auth import authenticate
+        from deep_agent.temporal.identity.delegation import delegation_registry
+
+        ticket = delegation_registry.issue(
+            {"identity": "alice-sub", "actor": "team-bot"}
+        )
+        try:
+            user = await authenticate({DELEGATION_HEADER: ticket})
+        finally:
+            delegation_registry.revoke(ticket)
+        assert user["identity"] == "alice-sub"
+
+    async def test_forged_ticket_rejected(self):
+        from deep_agent.aegra.auth import authenticate
+
+        with pytest.raises(PermissionError):
+            await authenticate({DELEGATION_HEADER: "forged"})
 
 
 class TestIdentitySettings:
