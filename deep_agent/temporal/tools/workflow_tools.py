@@ -14,17 +14,12 @@ import structlog
 
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.entities import Owner
 
 logger = structlog.get_logger()
 
 _GATEWAY_URL = os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
-_AGENT_NAME = os.environ.get(
-    "AIF_AGENT_NAME",
-    os.environ.get("DEPLOYED_AGENT_NAME", "local-agent"),
-)
-_AGENT_ORG = os.environ.get(
-    "AIF_AGENT_ORG", os.environ.get("DEPLOYED_AGENT_ORG", "aurora")
-)
 _AGENT_ENV = os.environ.get("AIF_AGENT_ENV", "preprod")
 
 _SCHED_PREFIX = "sched-"
@@ -69,7 +64,8 @@ async def create_workflow(
     name: str,
     prompt: str,
     cron: str,
-    service_account: str = "",
+    service_account: str,
+    owner: Owner,
     metadata: dict[str, Any] | None = None,
     timeout_minutes: int = 30,
     retries: int = 3,
@@ -80,7 +76,8 @@ async def create_workflow(
         name: Unique workflow name (e.g., 'weekly-sales-report')
         prompt: The message to send to the agent on each run
         cron: Cron expression (e.g., '0 9 * * MON' = every Monday 9 AM)
-        service_account: Optional service account name for headless auth
+        service_account: Registered service account that executes the run (required)
+        owner: Schedule owner, taken from the caller's validated JWT (never the body)
         metadata: Optional key-value pairs passed to the Worker at runtime
         timeout_minutes: Max execution time in minutes (default 30)
         retries: Max retry attempts (default 3)
@@ -97,6 +94,7 @@ async def create_workflow(
         )
 
         schedule_id = _to_schedule_id(name)
+        namespace = identity.settings.namespace
         await client.create_schedule(
             id=schedule_id,
             schedule=Schedule(
@@ -106,9 +104,12 @@ async def create_workflow(
                         "name": name,
                         "prompt": prompt,
                         "service_account": service_account,
+                        "owner": owner.as_claims(),
+                        "schedule_id": schedule_id,
                         "gateway_url": _GATEWAY_URL,
-                        "agent": _AGENT_NAME,
-                        "org": _AGENT_ORG,
+                        # Same values the vault path uses ("" when no org).
+                        "agent": namespace.agent,
+                        "org": namespace.org,
                         "environment": _AGENT_ENV,
                         "metadata": metadata or {},
                         "timeout_minutes": timeout_minutes,
@@ -266,7 +267,12 @@ async def update_workflow(
     timeout_minutes: int | None = None,
     retries: int | None = None,
 ) -> dict[str, Any]:
-    """Update an existing scheduled workflow's cron, prompt, or settings."""
+    """Update cron, prompt or settings.
+
+    ``service_account`` can change but not be cleared. The owner never changes.
+    """
+    if service_account is not None and not service_account:
+        return {"status": "error", "message": "service_account cannot be cleared"}
     try:
         client = await get_temporal_client()
         schedule_id = _to_schedule_id(name)

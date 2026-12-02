@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from deep_agent.temporal.identity.entities import AgentNamespace, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _safe_literal,
@@ -16,6 +17,8 @@ from deep_agent.temporal.tools.workflow_tools import (
     trigger_workflow,
     update_workflow,
 )
+
+OWNER = Owner(sub="owner-sub", email="jdoe@redhat.com", preferred_username="jdoe")
 
 
 class TestHelpers:
@@ -78,7 +81,9 @@ def mock_client():
 class TestCreateWorkflow:
     async def test_success(self, mock_client):
         mock_client.create_schedule = AsyncMock()
-        result = await create_workflow("weekly", "hello", "0 9 * * MON")
+        result = await create_workflow(
+            "weekly", "hello", "0 9 * * MON", "team-sa", OWNER
+        )
         assert result["status"] == "success"
         assert result["name"] == "weekly"
         assert result["cron"] == "0 9 * * MON"
@@ -87,7 +92,9 @@ class TestCreateWorkflow:
         mock_client.create_schedule = AsyncMock(
             side_effect=Exception("schedule already exists")
         )
-        result = await create_workflow("weekly", "hello", "0 9 * * MON")
+        result = await create_workflow(
+            "weekly", "hello", "0 9 * * MON", "team-sa", OWNER
+        )
         assert result["status"] == "error"
         assert "already exists" in result["message"]
 
@@ -95,14 +102,16 @@ class TestCreateWorkflow:
         mock_client.create_schedule = AsyncMock(
             side_effect=RuntimeError("connection lost")
         )
-        result = await create_workflow("weekly", "hello", "0 9 * * MON")
+        result = await create_workflow(
+            "weekly", "hello", "0 9 * * MON", "team-sa", OWNER
+        )
         assert result["status"] == "error"
         assert "connection lost" in result["message"]
 
     async def test_custom_timeout_retries(self, mock_client):
         mock_client.create_schedule = AsyncMock()
         result = await create_workflow(
-            "wf", "prompt", "* * * * *", timeout_minutes=60, retries=5
+            "wf", "prompt", "* * * * *", "team-sa", OWNER, timeout_minutes=60, retries=5
         )
         assert result["status"] == "success"
 
@@ -113,6 +122,28 @@ class TestCreateWorkflow:
         )
         assert blueprint["timeout_minutes"] == 60
         assert blueprint["retries"] == 5
+
+    @pytest.mark.parametrize(
+        ("org", "vault_dir"),
+        [("acme", ("acme", "sales-agent")), ("", ("sales-agent",))],
+    )
+    async def test_blueprint_agent_org_match_vault_path(
+        self, mock_client, org, vault_dir
+    ):
+        namespace = AgentNamespace(agent="sales-agent", org=org)
+        mock_client.create_schedule = AsyncMock()
+        container = MagicMock()
+        container.settings.namespace = namespace
+        with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+            await create_workflow("wf", "p", "* * * * *", "team-sa", OWNER)
+
+        schedule = mock_client.create_schedule.call_args.kwargs["schedule"]
+        blueprint = (
+            schedule.action.args[0] if schedule.action.args else schedule.action.arg
+        )
+        assert blueprint["agent"] == "sales-agent"
+        assert blueprint["org"] == org  # "" when no org — never a default
+        assert namespace.path_parts == vault_dir
 
 
 class TestListWorkflows:
