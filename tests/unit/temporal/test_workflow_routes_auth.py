@@ -25,6 +25,7 @@ def authorizer():
     from deep_agent.temporal.identity.authorizer import ScheduleAuthorizer
 
     broker = MagicMock()
+    broker.ensure_can_use = AsyncMock()
     resolver = MagicMock()
     resolver.resolve = AsyncMock(return_value=Caller(ALICE, None))
     return ScheduleAuthorizer(broker, resolver)
@@ -135,7 +136,7 @@ class TestManage:
                 "/api/workflows/daily", json={"service_account": "team-bot"}
             )
         assert resp.status_code == 200
-        authorizer._broker.ensure_can_use.assert_called_once_with("team-bot", ALICE)
+        authorizer._broker.ensure_can_use.assert_awaited_once_with("team-bot", ALICE)
 
     def test_admin_role_cannot_edit_someone_elses_schedule(self, client, authorizer):
         authorizer._resolver.resolve = AsyncMock(return_value=Caller(ALICE, "admins"))
