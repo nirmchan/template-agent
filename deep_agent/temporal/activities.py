@@ -17,7 +17,7 @@ from temporalio.exceptions import ApplicationError
 from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.constants import LOOPBACK_HTTP_TIMEOUT_SECONDS
 from deep_agent.temporal.identity.entities import RunReference
-from deep_agent.temporal.identity.errors import IdentityError
+from deep_agent.temporal.identity.errors import IdentityError, SchedulingDisabled
 from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.models import (
     AgentCall,
@@ -71,7 +71,10 @@ async def _agent(
                 yield client
     except IdentityError as exc:
         reason = f"{type(exc).__name__}: {exc}"
-        await _pause_schedule(auth.schedule_id, reason)
+        # A deployment misconfiguration is not the owner's fault: fail this run
+        # but keep the schedule active so it recovers once the config is fixed.
+        if not isinstance(exc, SchedulingDisabled):
+            await _pause_schedule(auth.schedule_id, reason)
         raise ApplicationError(
             reason, type=type(exc).__name__, non_retryable=True
         ) from None

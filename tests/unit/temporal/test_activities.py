@@ -257,3 +257,29 @@ class TestDirectInvokeBehaviour:
             ResultInput(auth=AUTH, thread_id="t")
         )
         assert result.output == "Agent completed"
+
+
+class TestSchedulingDisabledDoesNotPause:
+    async def test_config_error_fails_run_without_pausing(self):
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        run_identity = MagicMock()
+
+        @asynccontextmanager
+        async def disabled(_owner, _sa):
+            raise SchedulingDisabled("Scheduled runs are disabled: not configured")
+            yield  # pragma: no cover
+
+        run_identity.headers = disabled
+        pause = AsyncMock()
+        with (
+            patch.object(activities, "identity", MagicMock(run_identity=run_identity)),
+            patch.object(activities, "_pause_schedule", pause),
+            pytest.raises(ApplicationError) as exc,
+        ):
+            await activities.poll_agent_status(
+                PollInput(auth=AUTH, thread_id="t", run_id="r")
+            )
+        assert exc.value.non_retryable
+        assert exc.value.type == "SchedulingDisabled"
+        pause.assert_not_awaited()  # schedule stays active
