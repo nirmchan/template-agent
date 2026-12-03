@@ -271,10 +271,10 @@ async def create_workflow(
 async def list_workflows_route(
     request: Request,
 ) -> list[WorkflowSummary]:
-    """List schedules (developers only)."""
-    await identity.authorizer.developer(request)
+    """List the caller's own schedules (developers only)."""
+    caller = await identity.authorizer.developer(request)
     _check_temporal()
-    result = await _list_wf()
+    result = await _list_wf(caller.owner.ldap_uid)
     if result.get("status") == "error":
         raise HTTPException(status_code=500, detail=result["message"])
     workflows = result.get("workflows", [])
