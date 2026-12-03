@@ -39,6 +39,9 @@ def client(authorizer):
     with (
         patch.object(workflow_routes, "identity", container),
         patch.object(workflow_routes, "_check_temporal"),
+        patch.object(
+            workflow_routes, "count_user_workflows", AsyncMock(return_value=0)
+        ),
     ):
         yield TestClient(app)
 
@@ -134,3 +137,26 @@ class TestManage:
             )
         assert resp.status_code == 200
         authorizer._broker.ensure_can_use.assert_called_once_with("team-bot", BOB)
+
+
+class TestBulkOps:
+    @pytest.mark.parametrize(
+        ("path", "fn"),
+        [
+            ("/api/workflows/pause-all", "_pause_all_wf"),
+            ("/api/workflows/resume-all", "_resume_all_wf"),
+            ("/api/workflows/delete-all", "_delete_all_wf"),
+        ],
+    )
+    def test_scoped_to_callers_own_schedules(self, client, path, fn):
+        op = AsyncMock(return_value={"status": "success"})
+        with patch.object(workflow_routes, fn, op):
+            assert client.post(path).status_code == 200
+        op.assert_awaited_once_with("alice")
+
+    def test_plain_user_cannot_delete_all(self, client, authorizer):
+        authorizer._resolver.resolve = AsyncMock(return_value=Caller(ALICE, "users"))
+        op = AsyncMock()
+        with patch.object(workflow_routes, "_delete_all_wf", op):
+            assert client.post("/api/workflows/delete-all").status_code == 403
+        op.assert_not_awaited()
