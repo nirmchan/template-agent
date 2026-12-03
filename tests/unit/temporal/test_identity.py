@@ -541,7 +541,7 @@ class TestScheduledRunIdentity:
         ):
             user = await ScheduledRunIdentity.build_user(ALICE, "team-bot", _bundle())
         assert user["identity"] == "alice-sub"  # → ThreadORM.user_id
-        assert user["email"] == "alice@redhat.com"
+        assert user["email"] == "alice@example.com"
         assert user["access_token"] == "sa-at"  # → MCP/model + personalization
         assert user["actor"] == "team-bot"
         assert user["ldap_role"] == "builders"

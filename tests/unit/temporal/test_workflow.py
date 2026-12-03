@@ -75,7 +75,7 @@ class TestBlueprintWorkflowQuery:
 AUTH = {
     "owner": {
         "sub": "owner-sub",
-        "email": "jdoe@redhat.com",
+        "email": "jdoe@example.com",
         "preferred_username": "jdoe",
     },
     "service_account": "team-sa",

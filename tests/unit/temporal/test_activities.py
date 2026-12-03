@@ -21,7 +21,7 @@ from deep_agent.temporal.models import (
 )
 
 AUTH = RunAuth(
-    owner=Owner(sub="alice-sub", email="alice@redhat.com", preferred_username="alice"),
+    owner=Owner(sub="alice-sub", email="alice@example.com", preferred_username="alice"),
     service_account="team-bot",
     schedule_id="sched-daily",
 )
