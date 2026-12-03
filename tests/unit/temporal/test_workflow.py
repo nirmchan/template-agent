@@ -313,3 +313,8 @@ class TestBlueprintWorkflowRun:
         assert result.current_step == "failed"
         assert "service account" in result.error
         self._mock_wf.execute_activity.assert_not_called()
+
+    async def test_status_update_skipped_without_owner(self):
+        wf = BlueprintWorkflow()
+        await wf._update_status("thread-1", "success")  # no owner → no activity
+        self._mock_wf.execute_activity.assert_not_called()

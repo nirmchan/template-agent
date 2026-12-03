@@ -1131,3 +1131,18 @@ class TestStartupHooks:
             async with http_app._lifespan(MagicMock()):
                 pass
         start.assert_not_called()
+
+
+class TestRunIdentityWiring:
+    def test_container_builds_run_identity(self):
+        from deep_agent.temporal.identity import IdentityContainer
+
+        container = IdentityContainer()
+        container.__dict__["broker"] = MagicMock()
+        assert isinstance(container.run_identity, ScheduledRunIdentity)
+
+    def test_expired_tickets_are_evicted_on_issue(self):
+        registry = DelegationRegistry(ttl_seconds=0)
+        registry.issue({"identity": "old"})
+        registry.issue({"identity": "new"})
+        assert len(registry._grants) == 1

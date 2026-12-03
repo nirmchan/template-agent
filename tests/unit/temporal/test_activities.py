@@ -181,3 +181,50 @@ class TestAuthFailure:
         assert exc.value.type == "AccessDenied"
         pause.assert_awaited_once()
         assert pause.await_args.args[0] == "sched-daily"
+
+
+class TestHelpers:
+    def test_loopback_url_uses_agent_port(self):
+        container = MagicMock()
+        container.settings.agent_port = 5099
+        with patch.object(activities, "identity", container):
+            assert activities._loopback_url() == "http://127.0.0.1:5099"
+
+    async def test_pause_schedule_skips_without_id(self):
+        get_client = AsyncMock()
+        with patch("deep_agent.temporal.client.get_temporal_client", get_client):
+            await activities._pause_schedule("", "reason")
+        get_client.assert_not_awaited()
+
+    async def test_pause_schedule_pauses_with_reason(self):
+        handle = MagicMock()
+        handle.pause = AsyncMock()
+        temporal = MagicMock()
+        temporal.get_schedule_handle.return_value = handle
+        with patch(
+            "deep_agent.temporal.client.get_temporal_client",
+            AsyncMock(return_value=temporal),
+        ):
+            await activities._pause_schedule("sched-daily", "AccessDenied: gone")
+        temporal.get_schedule_handle.assert_called_once_with("sched-daily")
+        handle.pause.assert_awaited_once_with(note="AccessDenied: gone")
+
+    async def test_pause_failure_is_logged_not_raised(self):
+        with patch(
+            "deep_agent.temporal.client.get_temporal_client",
+            AsyncMock(side_effect=RuntimeError("down")),
+        ):
+            await activities._pause_schedule("sched-daily", "reason")  # no raise
+
+    async def test_agent_client_targets_loopback_with_delegated_headers(self):
+        @asynccontextmanager
+        async def headers(_owner, _sa):
+            yield {"x-delegation-ticket": "t", "Authorization": "Bearer sa"}
+
+        container = MagicMock()
+        container.settings.agent_port = 5002
+        container.run_identity.headers = headers
+        with patch.object(activities, "identity", container):
+            async with activities._agent(AUTH) as client:
+                assert str(client.base_url) == "http://127.0.0.1:5002"
+                assert client.headers["x-delegation-ticket"] == "t"
