@@ -541,7 +541,7 @@ class TestScheduledRunIdentity:
         assert meta == {
             "user_identity": "alice",
             "owner": "alice-sub",
-            "source": "schedule",
+            "source": "temporal_workflow",
             "actor": "team-bot",
             "schedule_id": "sched-a",
             "workflow_run_id": "run-1",

@@ -85,10 +85,10 @@ class ScheduledRunIdentity:
 
     @staticmethod
     def thread_metadata(
-        owner: Owner, sa_name: str, run: RunReference
+        owner: Owner, sa_name: str, run: RunReference, workflow_name: str = ""
     ) -> dict[str, str]:
         """Thread labels. Visibility comes from ``user_id``, not these."""
-        return {
+        metadata = {
             "user_identity": owner.email_local_part,
             "owner": owner.sub,
             "source": THREAD_SOURCE_SCHEDULE,
@@ -96,3 +96,6 @@ class ScheduledRunIdentity:
             "schedule_id": run.schedule_id,
             "workflow_run_id": run.workflow_run_id,
         }
+        if workflow_name:
+            metadata["workflow_name"] = workflow_name  # sidebar grouping
+        return metadata

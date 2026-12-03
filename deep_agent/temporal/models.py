@@ -24,6 +24,7 @@ class AgentCall(BaseModel):
     message: str
     timeout: int = 300
     step_id: str = "invoke"
+    workflow_name: str = ""
     auth: RunAuth
 
 

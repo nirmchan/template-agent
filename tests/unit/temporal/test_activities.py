@@ -77,7 +77,22 @@ class TestSubmit:
         assert body["thread_id"] == result.thread_id
         assert body["metadata"]["owner"] == "alice-sub"
         assert body["metadata"]["actor"] == "team-bot"
-        assert body["metadata"]["source"] == "schedule"
+        assert body["metadata"]["source"] == "temporal_workflow"
+        assert "workflow_name" not in body["metadata"]
+
+    async def test_workflow_name_set_at_thread_creation(self, agent, activity_info):
+        agent.post = AsyncMock(side_effect=[_resp(200), _resp(200, {"run_id": "r1"})])
+        agent.get = AsyncMock(return_value=_resp(200, []))
+
+        await activities.submit_agent_invoke(
+            AgentCall(agent="a", message="hi", workflow_name="weekly-report", auth=AUTH)
+        )
+
+        thread_meta = agent.post.await_args_list[0].kwargs["json"]["metadata"]
+        run_meta = agent.post.await_args_list[1].kwargs["json"]["metadata"]
+        assert thread_meta["workflow_name"] == "weekly-report"
+        assert run_meta["workflow_name"] == "weekly-report"
+        agent.patch.assert_not_called()  # no separate metadata PATCH
 
     async def test_retry_reuses_existing_run(self, agent, activity_info):
         agent.post = AsyncMock(return_value=_resp(200))

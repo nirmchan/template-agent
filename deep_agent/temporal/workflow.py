@@ -88,6 +88,7 @@ class BlueprintWorkflow:
                 environment=blueprint.get("environment", "preprod"),
                 message=blueprint["prompt"],
                 timeout=timeout_s,
+                workflow_name=self._state.workflow_name,
                 auth=self._auth,
             )
             self._state.current_step = "invoke"
@@ -121,6 +122,7 @@ class BlueprintWorkflow:
                     message=message,
                     timeout=step_timeout,
                     step_id=step_id,
+                    workflow_name=self._state.workflow_name,
                     auth=self._auth,
                 )
                 resp = await self._invoke_agent(call, retry)

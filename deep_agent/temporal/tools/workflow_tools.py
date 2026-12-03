@@ -19,7 +19,6 @@ from deep_agent.temporal.identity.entities import Owner
 
 logger = structlog.get_logger()
 
-_GATEWAY_URL = os.environ.get("AIF_GATEWAY_URL", "http://localhost:8081")
 _AGENT_ENV = os.environ.get("AIF_AGENT_ENV", "preprod")
 
 _SCHED_PREFIX = "sched-"
@@ -60,6 +59,52 @@ def _decode_blueprint(action: Any) -> dict[str, Any]:
     return {}
 
 
+_OVERLAP_POLICIES = {
+    "skip": "SKIP",
+    "allow": "ALLOW_ALL",
+    "cancel": "CANCEL_OTHER",
+    "terminate": "TERMINATE_OTHER",
+}
+
+
+def _parse_note(note: str) -> dict[str, str]:
+    """Parse schedule note ``name | cron | created_by`` into a dict."""
+    parts = note.split(" | ")
+    result: dict[str, str] = {}
+    if len(parts) >= 1:
+        result["name"] = parts[0]
+    if len(parts) >= 2:
+        result["cron"] = parts[1]
+    if len(parts) >= 3:
+        result["created_by"] = parts[2]
+    return result
+
+
+async def count_user_workflows(user_id: str) -> int:
+    """Count how many workflow schedules a user owns.
+
+    Raises on Temporal errors so the caller fails closed (denies creation)
+    rather than silently allowing unlimited workflows.
+    """
+    return len(await _owned_schedule_ids(user_id))
+
+
+async def _owned_schedule_ids(created_by: str) -> list[str]:
+    """Schedule IDs whose note records ``created_by``. Empty → none."""
+    if not created_by:
+        return []
+    client = await get_temporal_client()
+    ids: list[str] = []
+    async for sched in await client.list_schedules():
+        if not sched.id.startswith(_SCHED_PREFIX):
+            continue
+        state = getattr(getattr(sched, "schedule", None), "state", None)
+        note = getattr(state, "note", "") or ""
+        if _parse_note(note).get("created_by") == created_by:
+            ids.append(sched.id)
+    return ids
+
+
 async def create_workflow(
     name: str,
     prompt: str,
@@ -69,19 +114,18 @@ async def create_workflow(
     metadata: dict[str, Any] | None = None,
     timeout_minutes: int = 30,
     retries: int = 3,
+    description: str = "",
+    timezone: str = "UTC",
+    overlap_policy: str = "skip",
+    paused: bool = False,
+    notification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create a scheduled workflow that runs the agent on a cron schedule.
+    """Create a schedule that runs the agent on ``cron``.
 
-    Args:
-        name: Unique workflow name (e.g., 'weekly-sales-report')
-        prompt: The message to send to the agent on each run
-        cron: Cron expression (e.g., '0 9 * * MON' = every Monday 9 AM)
-        service_account: Registered service account that executes the run (required)
-        owner: Schedule owner, taken from the caller's validated JWT (never the body)
-        metadata: Optional key-value pairs passed to the Worker at runtime
-        timeout_minutes: Max execution time in minutes (default 30)
-        retries: Max retry attempts (default 3)
+    ``owner`` comes from the caller's validated JWT; ``created_by`` in the
+    schedule note is derived from it.
     """
+    created_by = owner.ldap_uid
     try:
         client = await get_temporal_client()
         from temporalio.client import (
@@ -93,37 +137,63 @@ async def create_workflow(
             ScheduleState,
         )
 
+        if overlap_policy not in _OVERLAP_POLICIES:
+            return {
+                "status": "error",
+                "message": f"Invalid overlap_policy '{overlap_policy}'. "
+                f"Must be one of: {', '.join(sorted(_OVERLAP_POLICIES))}",
+            }
+        policy_name = _OVERLAP_POLICIES[overlap_policy]
+        temporal_overlap = getattr(ScheduleOverlapPolicy, policy_name)
+
         schedule_id = _to_schedule_id(name)
         namespace = identity.settings.namespace
+        blueprint: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "prompt": prompt,
+            "service_account": service_account,
+            "owner": owner.as_claims(),
+            "schedule_id": schedule_id,
+            # Same values the vault path uses ("" when no org).
+            "agent": namespace.agent,
+            "org": namespace.org,
+            "environment": _AGENT_ENV,
+            "timeout_minutes": timeout_minutes,
+            "retries": retries,
+            "schedule": {
+                "cron": cron,
+                "timezone": timezone,
+                "overlap_policy": overlap_policy,
+            },
+            "metadata": metadata or {},
+        }
+        if notification:
+            blueprint["notification"] = notification
+
         await client.create_schedule(
             id=schedule_id,
             schedule=Schedule(
                 action=ScheduleActionStartWorkflow(
                     workflow="BlueprintWorkflow",
-                    arg={
-                        "name": name,
-                        "prompt": prompt,
-                        "service_account": service_account,
-                        "owner": owner.as_claims(),
-                        "schedule_id": schedule_id,
-                        "gateway_url": _GATEWAY_URL,
-                        # Same values the vault path uses ("" when no org).
-                        "agent": namespace.agent,
-                        "org": namespace.org,
-                        "environment": _AGENT_ENV,
-                        "metadata": metadata or {},
-                        "timeout_minutes": timeout_minutes,
-                        "retries": retries,
-                    },
+                    arg=blueprint,
                     id=(f"wf-{name}-{{{{.ScheduledTime.Format `20060102-150405`}}}}"),
                     task_queue=temporal_config.task_queue,
                 ),
-                spec=ScheduleSpec(cron_expressions=[cron]),
-                policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
-                state=ScheduleState(note=f"{name} | {cron}"),
+                spec=ScheduleSpec(
+                    cron_expressions=[cron],
+                    time_zone_name=timezone if timezone != "UTC" else None,
+                ),
+                policy=SchedulePolicy(overlap=temporal_overlap),
+                state=ScheduleState(
+                    note=f"{name} | {cron} | {created_by}"
+                    if created_by
+                    else f"{name} | {cron}",
+                    paused=paused,
+                ),
             ),
         )
-        logger.info("workflow_created", name=name, cron=cron)
+        logger.info("workflow_created", name=name, cron=cron, created_by=created_by)
         return {
             "status": "success",
             "id": schedule_id,
@@ -162,6 +232,7 @@ async def list_workflows() -> dict[str, Any]:
             )
             if cron_exprs:
                 cron = cron_exprs[0]
+            parsed_note = _parse_note(note)
             workflows.append(
                 {
                     "name": sched.id.removeprefix(_SCHED_PREFIX),
@@ -170,6 +241,7 @@ async def list_workflows() -> dict[str, Any]:
                     "cron": cron,
                     "next_run": (str(next_runs[0]) if next_runs else "not scheduled"),
                     "last_run": (str(recent[-1].started_at) if recent else "never"),
+                    "created_by": parsed_note.get("created_by"),
                 }
             )
         return {
@@ -266,6 +338,8 @@ async def update_workflow(
     service_account: str | None = None,
     timeout_minutes: int | None = None,
     retries: int | None = None,
+    description: str | None = None,
+    notification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update cron, prompt or settings.
 
@@ -304,6 +378,12 @@ async def update_workflow(
             if retries is not None:
                 blueprint["retries"] = retries
                 changed = True
+            if description is not None:
+                blueprint["description"] = description
+                changed = True
+            if notification is not None:
+                blueprint["notification"] = notification
+                changed = True
 
             if changed and isinstance(action, ScheduleActionStartWorkflow):
                 action.args = [blueprint]
@@ -312,7 +392,13 @@ async def update_workflow(
                 schedule.spec = ScheduleSpec(cron_expressions=[cron])
                 wf_name = name.removeprefix(_SCHED_PREFIX)
                 if schedule.state:
-                    schedule.state.note = f"{wf_name} | {cron}"
+                    existing = _parse_note(schedule.state.note or "")
+                    owner = existing.get("created_by", "")
+                    schedule.state.note = (
+                        f"{wf_name} | {cron} | {owner}"
+                        if owner
+                        else f"{wf_name} | {cron}"
+                    )
 
             return ScheduleUpdate(schedule=schedule)
 
@@ -345,3 +431,78 @@ async def trigger_workflow(name: str) -> dict[str, Any]:
             "status": "error",
             "message": f"Could not trigger '{name}': {e}",
         }
+
+
+async def pause_all_workflows(created_by: str) -> dict[str, Any]:
+    """Pause every schedule owned by ``created_by``; others are untouched."""
+    try:
+        schedule_ids = await _owned_schedule_ids(created_by)
+        paused = 0
+        errors: list[str] = []
+        for sid in schedule_ids:
+            result = await pause_workflow(sid)
+            if result["status"] == "success":
+                paused += 1
+            else:
+                errors.append(f"{sid}: {result['message']}")
+
+        logger.info("workflows_paused_all", count=paused, errors=len(errors))
+        return {
+            "status": "success",
+            "paused": paused,
+            "errors": errors,
+            "message": f"Paused {paused} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_pause_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
+
+
+async def resume_all_workflows(created_by: str) -> dict[str, Any]:
+    """Resume every schedule owned by ``created_by``; others are untouched."""
+    try:
+        schedule_ids = await _owned_schedule_ids(created_by)
+        resumed = 0
+        errors: list[str] = []
+        for sid in schedule_ids:
+            result = await resume_workflow(sid)
+            if result["status"] == "success":
+                resumed += 1
+            else:
+                errors.append(f"{sid}: {result['message']}")
+
+        logger.info("workflows_resumed_all", count=resumed, errors=len(errors))
+        return {
+            "status": "success",
+            "resumed": resumed,
+            "errors": errors,
+            "message": f"Resumed {resumed} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_resume_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}
+
+
+async def delete_all_workflows(created_by: str) -> dict[str, Any]:
+    """Delete every schedule owned by ``created_by``; others are untouched."""
+    try:
+        schedule_ids = await _owned_schedule_ids(created_by)
+        deleted = 0
+        errors: list[str] = []
+        for sid in schedule_ids:
+            result = await delete_workflow(sid)
+            if result["status"] == "success":
+                deleted += 1
+            else:
+                errors.append(f"{sid}: {result['message']}")
+
+        logger.info("workflows_deleted_all", count=deleted, errors=len(errors))
+        return {
+            "status": "success",
+            "deleted": deleted,
+            "errors": errors,
+            "message": f"Deleted {deleted} workflow(s).",
+        }
+    except Exception as e:
+        logger.error("workflows_delete_all_failed", error=str(e))
+        return {"status": "error", "message": str(e)}

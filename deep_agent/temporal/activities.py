@@ -98,7 +98,7 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
     )
     thread_id = ScheduledRunIdentity.thread_id(run_ref)
     metadata = ScheduledRunIdentity.thread_metadata(
-        call.auth.owner, call.auth.service_account, run_ref
+        call.auth.owner, call.auth.service_account, run_ref, call.workflow_name
     )
 
     async with _agent(call.auth) as client:
