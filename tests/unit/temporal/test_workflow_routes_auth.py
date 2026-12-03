@@ -183,3 +183,63 @@ class TestOtherAgentsSchedules:
         ):
             await workflow_routes._schedule_owner("daily")
         assert exc.value.status_code == 404
+
+
+class TestScheduleOwnerLookup:
+    @staticmethod
+    def _temporal(describe):
+        handle = MagicMock()
+        handle.describe = describe
+        temporal = MagicMock()
+        temporal.get_schedule_handle.return_value = handle
+        return patch.object(
+            workflow_routes, "get_temporal_client", AsyncMock(return_value=temporal)
+        )
+
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [(RuntimeError("schedule not found"), 404), (RuntimeError("timeout"), 503)],
+    )
+    async def test_temporal_errors(self, error, status):
+        from fastapi import HTTPException
+
+        with (
+            self._temporal(AsyncMock(side_effect=error)),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await workflow_routes._schedule_owner("daily")
+        assert exc.value.status_code == status
+
+    @pytest.mark.parametrize(
+        ("blueprint", "expected"),
+        [
+            ({"owner": {"sub": "bob-sub", "preferred_username": "bob"}}, "bob-sub"),
+            ({}, ""),  # created before owners were recorded → admins only
+        ],
+    )
+    async def test_reads_owner_from_blueprint(self, blueprint, expected):
+        desc = MagicMock()
+        desc.memo = AsyncMock(return_value={})
+        with (
+            self._temporal(AsyncMock(return_value=desc)),
+            patch.object(workflow_routes, "_decode_blueprint", return_value=blueprint),
+            patch.object(workflow_routes, "belongs_to_agent", return_value=True),
+        ):
+            owner = await workflow_routes._schedule_owner("daily")
+        assert owner.sub == expected
+
+
+class TestPerScheduleRoutesRequireManager:
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("get", "/api/workflows/daily"),
+            ("post", "/api/workflows/daily/trigger"),
+            ("post", "/api/workflows/daily/pause"),
+            ("post", "/api/workflows/daily/resume"),
+            ("get", "/api/workflows/daily/runs"),
+        ],
+    )
+    def test_non_owner_is_403(self, client, method, path):
+        with _schedule_owned_by(BOB):
+            assert getattr(client, method)(path).status_code == 403
