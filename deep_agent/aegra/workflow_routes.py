@@ -82,7 +82,7 @@ def _check_temporal() -> None:
 
 
 async def _schedule_owner(workflow_id: str) -> Owner:
-    """Owner stored in the schedule. Empty ``sub`` (legacy) means admins only.
+    """Owner stored in the schedule. Empty ``sub`` (legacy) means nobody can manage it.
 
     404 if the schedule belongs to a different agent or org.
     """
@@ -101,7 +101,7 @@ async def _schedule_owner(workflow_id: str) -> Owner:
 
 
 async def _require_manager(request: Request, workflow_id: str) -> Owner:
-    """Allow the schedule owner or an admin. Returns the owner."""
+    """Allow the schedule owner only. Returns the owner."""
     _check_temporal()
     owner = await _schedule_owner(workflow_id)
     await identity.authorizer.authorize_manage(request, owner.sub)
