@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,13 +51,13 @@ from deep_agent.temporal.identity.verifier import ServiceAccountVerifier
 VAULT_TOKEN = "vault-token"
 NAMESPACE = AgentNamespace(agent="agent", org="aurora")
 ALICE = Owner(
-    sub="alice-sub", email="alice@redhat.com", preferred_username="alice", name="Alice"
+    sub="alice-sub", email="alice@example.com", preferred_username="alice", name="Alice"
 )
-BOB = Owner(sub="bob-sub", email="bob@redhat.com", preferred_username="bob")
+BOB = Owner(sub="bob-sub", email="bob@example.com", preferred_username="bob")
 SA_CLAIMS = {
     "sub": "sa-sub",
     "preferred_username": "team+bot",
-    "email": "team+bot@redhat.com",
+    "email": "team+bot@example.com",
     "sn": "service account",
 }
 
@@ -157,12 +158,12 @@ class TestLocalVault:
         with pytest.raises(VaultAccessDenied):
             LocalVault(tmp_path / "nope", VAULT_TOKEN, NAMESPACE).records("alice")
 
-    @pytest.mark.parametrize("bad", ["../escape", "a/b", "", "UPPER"])
+    @pytest.mark.parametrize("bad", ["../escape", "a/b", "", "UPPER", "team-bot\n"])
     def test_rejects_unsafe_sa_names(self, vault, bad):
         with pytest.raises(InvalidServiceAccountName):
             vault.read("alice", bad)
 
-    @pytest.mark.parametrize("bad", ["..", ".", "a/b", "", "../alice"])
+    @pytest.mark.parametrize("bad", ["..", ".", "a/b", "", "../alice", "alice\n"])
     def test_rejects_unsafe_usernames(self, vault, bad):
         with pytest.raises(InvalidVaultUser):
             vault.read(bad, "team-bot")
@@ -253,7 +254,7 @@ class TestRegistration:
         assert vault.read("alice", "team-bot") is None
 
     async def test_personal_account_stores_nothing(self, broker, vault, cipher):
-        broker._decode_claims = lambda _t: {"sub": "x", "email": "alice@redhat.com"}
+        broker._decode_claims = lambda _t: {"sub": "x", "email": "alice@example.com"}
         with pytest.raises(PersonalAccountRejected):
             await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         assert vault.read("alice", "team-bot") is None
@@ -298,33 +299,38 @@ class TestManagement:
 
     async def test_others_cannot_see_or_use(self, broker, cipher):
         await self._registered(broker, cipher)
-        assert [r.sa_name for r in broker.list_usable(ALICE)] == ["team-bot"]
-        assert broker.list_usable(BOB) == []
+        assert [r.sa_name for r in await broker.list_usable(ALICE)] == ["team-bot"]
+        assert await broker.list_usable(BOB) == []
         with pytest.raises(ServiceAccountForbidden):
-            broker.ensure_can_use("team-bot", BOB)
+            await broker.ensure_can_use("team-bot", BOB)
 
     async def test_others_cannot_rotate_or_remove(self, broker, cipher):
         await self._registered(broker, cipher)
         with pytest.raises(ServiceAccountForbidden):
             await broker.update("team-bot", cipher.encrypt(CREDS), BOB)
         with pytest.raises(ServiceAccountForbidden):
-            broker.remove("team-bot", BOB)
+            await broker.remove("team-bot", BOB)
 
     async def test_unknown_sa_is_forbidden(self, broker):
         with pytest.raises(ServiceAccountForbidden):
-            broker.ensure_can_use("ghost", ALICE)
+            await broker.ensure_can_use("ghost", ALICE)
 
     async def test_rotate_evicts_only_callers_cached_token(self, broker, cipher, sso):
         await self._registered(broker, cipher)
+        await broker.register("team-bot", cipher.encrypt(CREDS), BOB)
         await broker.get_token(ALICE, "team-bot")
+        await broker.get_token(BOB, "team-bot")
         await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+        assert (BOB.sub, "team-bot") in broker._cache
         sso.login.reset_mock()
+        await broker.get_token(BOB, "team-bot")
+        sso.login.assert_not_awaited()  # Bob served from cache
         await broker.get_token(ALICE, "team-bot")
-        sso.login.assert_awaited_once()
+        sso.login.assert_awaited_once()  # Alice logs in again
 
     async def test_remove(self, broker, cipher, vault):
         await self._registered(broker, cipher)
-        broker.remove("team-bot", ALICE)
+        await broker.remove("team-bot", ALICE)
         assert vault.read("alice", "team-bot") is None
 
 
@@ -376,7 +382,7 @@ class TestGetToken:
 
     async def test_fresh_login_reverifies_account(self, broker, cipher, sso):
         await self._registered(broker, cipher, sso)
-        broker._decode_claims = lambda _t: {"sub": "x", "email": "someone@redhat.com"}
+        broker._decode_claims = lambda _t: {"sub": "x", "email": "someone@example.com"}
         with pytest.raises(PersonalAccountRejected):
             await broker.get_token(ALICE, "team-bot")
 
@@ -428,9 +434,9 @@ class TestScheduleAuthorizer:
     async def test_sa_checked_in_given_owners_folder(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         authorizer = self._authorizer(broker, Caller(ALICE, None))
-        authorizer.authorize_sa_for(ALICE, "team-bot")
+        await authorizer.authorize_sa_for(ALICE, "team-bot")
         with pytest.raises(ServiceAccountForbidden):
-            authorizer.authorize_sa_for(BOB, "team-bot")
+            await authorizer.authorize_sa_for(BOB, "team-bot")
 
     async def test_cannot_use_someone_elses_sa(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
@@ -995,6 +1001,77 @@ class TestSSOClient:
             await sso.login(CREDS)
         assert posted == ["https://sso/realms/x/protocol/openid-connect/token"]
 
+    async def test_discovery_retried_after_failure(self):
+        import httpx
+
+        state = {"discovery_up": False, "posted": []}
+
+        def handler(request):
+            if request.method == "GET":
+                if not state["discovery_up"]:
+                    return httpx.Response(503)
+                return httpx.Response(
+                    200, json={"token_endpoint": "https://idp.example.com/token"}
+                )
+            state["posted"].append(str(request.url))
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="https://idp.example.com", token_url=""
+        )
+        with patcher:
+            await sso.login(CREDS)  # discovery down → fallback, not cached
+            state["discovery_up"] = True
+            await sso.login(CREDS)
+            await sso.login(CREDS)
+        assert state["posted"] == [
+            "https://idp.example.com/protocol/openid-connect/token",
+            "https://idp.example.com/token",
+            "https://idp.example.com/token",
+        ]
+
+    @pytest.mark.parametrize(
+        ("discovered", "override"),
+        [("http://idp.example.com/token", ""), ("", "http://idp.example.com/token")],
+    )
+    async def test_https_issuer_rejects_http_endpoint(self, discovered, override):
+        import httpx
+
+        posted = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(200, json={"token_endpoint": discovered})
+            posted.append(request)
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="https://idp.example.com", token_url=override
+        )
+        with patcher, pytest.raises(SALoginFailed, match="HTTPS"):
+            await sso.login(CREDS)
+        assert posted == []  # credentials never sent
+
+    async def test_http_issuer_allowed_for_local_dev(self):
+        import httpx
+
+        posted = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(
+                    200, json={"token_endpoint": "http://localhost:8080/token"}
+                )
+            posted.append(str(request.url))
+            return httpx.Response(200, json={"access_token": "at"})
+
+        sso, patcher = self._client(
+            handler, issuer="http://localhost:8080", token_url=""
+        )
+        with patcher:
+            await sso.login(CREDS)
+        assert posted == ["http://localhost:8080/token"]
+
     async def test_override_skips_discovery(self):
         import httpx
 
@@ -1302,9 +1379,9 @@ class TestSubFolders:
     async def test_reused_username_cannot_see_or_use(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         new_alice = Owner(sub="new-sub", preferred_username="alice")  # same username
-        assert broker.list_usable(new_alice) == []
+        assert await broker.list_usable(new_alice) == []
         with pytest.raises(ServiceAccountForbidden):
-            broker.ensure_can_use("team-bot", new_alice)
+            await broker.ensure_can_use("team-bot", new_alice)
         with pytest.raises(SALoginFailed) as exc:
             await broker.get_token(new_alice, "team-bot")
         assert "alice" not in str(exc.value)  # generic message, no username
@@ -1312,7 +1389,7 @@ class TestSubFolders:
     async def test_renamed_user_keeps_their_service_accounts(self, broker, cipher):
         await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
         renamed = Owner(sub=ALICE.sub, preferred_username="alice.smith")
-        assert [r.sa_name for r in broker.list_usable(renamed)] == ["team-bot"]
+        assert [r.sa_name for r in await broker.list_usable(renamed)] == ["team-bot"]
 
     @pytest.mark.parametrize(
         "sub", ["3f2a9c1e-7d4b-4a77-b0aa-1c2d3e4f5a6b", "auth0|1234", "Mixed-Case-ID"]
@@ -1402,3 +1479,285 @@ class TestSSOAlwaysVerifiesTLS:
         ):
             await SSOClient("https://idp", "agent").login(CREDS)
         assert seen == [True, True]
+
+
+class TestSecretsNotInRepr:
+    def test_app_settings_repr_hides_schedule_secrets(self):
+        from deep_agent.src.settings import Settings
+
+        s = Settings(
+            SCHEDULE_VAULT_TOKEN="vt-s3cret",
+            SA_CREDENTIAL_ENCRYPTION_KEY="key-s3cret",
+            SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS="old-s3cret",
+        )
+        text = repr(s)
+        for secret in ("vt-s3cret", "key-s3cret", "old-s3cret"):
+            assert secret not in text
+
+    def test_identity_settings_repr_hides_secrets(self, tmp_path):
+        from deep_agent.temporal.identity.settings import IdentitySettings
+
+        s = IdentitySettings(
+            sso_issuer_url="https://sso",
+            sso_client_id="agent",
+            sso_client_secret="client-s3cret",
+            vault_path=tmp_path,
+            vault_token="vt-s3cret",
+            encryption_key="key-s3cret",
+            encryption_key_previous="old-s3cret",
+            namespace=NAMESPACE,
+            agent_port=5002,
+        )
+        text = repr(s)
+        for secret in ("client-s3cret", "vt-s3cret", "key-s3cret", "old-s3cret"):
+            assert secret not in text
+        assert "agent" in text  # non-secret fields still shown
+
+
+class TestInvalidSettingsDisableSchedulingOnly:
+    def _bad_backend(self):
+        app = MagicMock(
+            SCHEDULE_VAULT_BACKEND="s3",
+            SCHEDULE_VAULT_PATH=".vault",
+            SCHEDULE_VAULT_TOKEN="",
+            SA_CREDENTIAL_ENCRYPTION_KEY="",
+            SA_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS="",
+            DEPLOYED_AGENT_NAME="sales-agent",
+            DEPLOYED_AGENT_ORG="",
+            AGENT_PORT=5002,
+        )
+        return patch("deep_agent.src.settings.settings", app)
+
+    def test_settings_raise_scheduling_disabled_503(self):
+        from deep_agent.temporal.identity import IdentityContainer
+        from deep_agent.temporal.identity.errors import SchedulingDisabled
+
+        with self._bad_backend(), pytest.raises(SchedulingDisabled) as exc:
+            IdentityContainer().settings
+        assert exc.value.status_code == 503
+        assert "SCHEDULE_VAULT_BACKEND" in str(exc.value)
+
+    async def test_startup_reencrypt_logs_and_continues(self):
+        from deep_agent.temporal.identity import IdentityContainer
+
+        with (
+            self._bad_backend(),
+            patch("deep_agent.temporal.identity.logger") as log,
+        ):
+            await IdentityContainer().reencrypt_on_startup()  # must not raise
+        log.error.assert_called_once()
+        assert "SCHEDULE_VAULT_BACKEND" in log.error.call_args.kwargs["reason"]
+
+    async def test_lifespan_continues_with_invalid_backend(self):
+        from deep_agent.aegra import http_app
+        from deep_agent.temporal.identity import IdentityContainer
+
+        start = MagicMock()
+        with (
+            self._bad_backend(),
+            patch("deep_agent.aegra.startup.run_startup", AsyncMock()),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_metrics"),
+            patch("deep_agent.src.observability.otel_setup.setup_otel_traces"),
+            patch.object(http_app, "_verify_custom_thread_delete"),
+            patch("deep_agent.temporal.identity.identity", IdentityContainer()),
+            patch("deep_agent.temporal.worker.start_worker", start),
+            patch("deep_agent.temporal.worker.stop_worker", AsyncMock()),
+        ):
+            async with http_app._lifespan(MagicMock()):
+                pass
+        start.assert_called_once()  # agent (and chat) still come up
+
+
+class TestConcurrentChanges:
+    """Races with remove/update while an operation awaits SSO."""
+
+    async def _registered(self, broker, cipher, sso):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        sso.login.reset_mock()
+
+    async def test_update_does_not_recreate_removed_account(
+        self, broker, vault, cipher, sso
+    ):
+        await self._registered(broker, cipher, sso)
+
+        async def login_then_removed(_creds):
+            await broker.remove("team-bot", ALICE)  # deleted while verifying
+            return _bundle()
+
+        sso.login.side_effect = login_then_removed
+        with pytest.raises(ServiceAccountForbidden):
+            await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+        assert vault.read("alice-sub", "team-bot") is None  # not recreated
+
+    async def test_removed_token_is_not_cached(self, broker, cipher, sso):
+        await self._registered(broker, cipher, sso)
+
+        async def login_then_removed(_creds):
+            await broker.remove("team-bot", ALICE)
+            return _bundle()
+
+        sso.login.side_effect = login_then_removed
+        with pytest.raises(SALoginFailed):
+            await broker.get_token(ALICE, "team-bot")
+        assert broker._cache == {}
+        sso.login.side_effect = None
+        with pytest.raises(SALoginFailed):  # still gone, nothing served from cache
+            await broker.get_token(ALICE, "team-bot")
+
+    async def test_reencrypt_does_not_overwrite_rotated_credentials(self, vault, sso):
+        old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+        vault.write(
+            "alice-sub",
+            ServiceAccountRecord("team-bot", CredentialCipher(old).encrypt(CREDS)),
+        )
+        rotated = CredentialCipher(new).encrypt(SACredentials("team+bot", "rotated"))
+
+        async def login_then_rotated(_creds):
+            vault.write(
+                "alice-sub", ServiceAccountRecord("team-bot", rotated)
+            )  # update
+            return _bundle()
+
+        sso.login.side_effect = login_then_rotated
+        broker = CredentialBroker(
+            store=vault,
+            cipher=CredentialCipher(new, previous_key=old),
+            sso=sso,
+            verifier=_verifier(),
+            claims_decoder=lambda _t: dict(SA_CLAIMS),
+            rate_limiter=SlidingWindowRateLimiter(3, 60),
+            refresh_skew_seconds=60,
+        )
+        await broker.get_token(ALICE, "team-bot")
+        assert vault.read("alice-sub", "team-bot").ciphertext == rotated  # kept
+
+
+class TestLocalReplace:
+    def test_replace_missing_is_false_and_creates_nothing(self, vault, tmp_path):
+        assert (
+            vault.replace("alice-sub", ServiceAccountRecord("team-bot", "x")) is False
+        )
+        assert vault.users() == []
+
+    def test_replace_existing(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "old"))
+        assert (
+            vault.replace("alice-sub", ServiceAccountRecord("team-bot", "new")) is True
+        )
+        assert vault.read("alice-sub", "team-bot").ciphertext == "new"
+
+    def test_replace_only_if_unchanged(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "current"))
+        record = ServiceAccountRecord("team-bot", "stale-rewrite")
+        assert vault.replace("alice-sub", record, expected="something-else") is False
+        assert vault.read("alice-sub", "team-bot").ciphertext == "current"
+        assert vault.replace("alice-sub", record, expected="current") is True
+
+    def test_lock_file_not_listed_as_record(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        vault.replace("alice-sub", ServiceAccountRecord("team-bot", "y"))
+        assert [r.sa_name for r in vault.records("alice-sub")] == ["team-bot"]
+
+
+class TestStoredLeftovers:
+    """Concurrent deletes and keys written outside the app."""
+
+    def test_concurrent_delete_is_absent_not_500(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        path = vault._path("alice-sub", "team-bot")
+        real_unlink = Path.unlink
+
+        def removed_by_someone_else(self, *args, **kwargs):
+            real_unlink(self)
+            real_unlink(self, *args, **kwargs)  # second unlink: already gone
+
+        with patch.object(Path, "unlink", removed_by_someone_else):
+            assert vault.delete("alice-sub", "team-bot") is False
+        assert not path.exists()
+
+    def test_read_of_vanished_file_is_none(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        real_read = Path.read_text
+
+        def vanished(self, *args, **kwargs):
+            if self.suffix == ".json":
+                raise FileNotFoundError(self)
+            return real_read(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", vanished):
+            assert vault.read("alice-sub", "team-bot") is None
+            assert vault.records("alice-sub") == []
+            assert (
+                vault.replace("alice-sub", ServiceAccountRecord("team-bot", "y"))
+                is False
+            )
+
+    def test_invalid_names_are_skipped(self, vault):
+        vault.write("alice-sub", ServiceAccountRecord("team-bot", "x"))
+        user_dir = vault._user_dir("alice-sub")
+        (user_dir / "Bad Name.json").write_text('{"ciphertext": "y"}')
+        (user_dir.parent / "bad user").mkdir()
+        assert [r.sa_name for r in vault.records("alice-sub")] == ["team-bot"]
+        assert vault.users() == ["alice-sub"]
+
+    def test_reencrypt_continues_after_a_failing_user(self, vault, sso):
+        old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+        for user in ("alice-sub", "bob-sub"):
+            vault.write(
+                user,
+                ServiceAccountRecord("team-bot", CredentialCipher(old).encrypt(CREDS)),
+            )
+        broker = CredentialBroker(
+            store=vault,
+            cipher=CredentialCipher(new, previous_key=old),
+            sso=sso,
+            verifier=_verifier(),
+            claims_decoder=lambda _t: dict(SA_CLAIMS),
+            rate_limiter=SlidingWindowRateLimiter(3, 60),
+            refresh_skew_seconds=60,
+        )
+        real_records = vault.records
+
+        def alice_fails(user):
+            if user == "alice-sub":
+                raise InvalidServiceAccountName()
+            return real_records(user)
+
+        with patch.object(vault, "records", side_effect=alice_fails):
+            assert broker.reencrypt_all() == 1  # bob still rotated
+
+
+class TestOffEventLoop:
+    """Store calls run in a worker thread, never on the event loop thread."""
+
+    async def test_store_calls_run_in_worker_threads(self, broker, cipher, vault):
+        import threading
+
+        loop_thread = threading.get_ident()
+        seen: set[int] = set()
+        for name in ("read", "create", "replace", "delete", "records"):
+            real = getattr(vault, name)
+
+            def spy(*args, _real=real, **kwargs):
+                seen.add(threading.get_ident())
+                return _real(*args, **kwargs)
+
+            setattr(vault, name, spy)
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+        await broker.list_usable(ALICE)
+        await broker.update("team-bot", cipher.encrypt(CREDS), ALICE)
+        await broker.get_token(ALICE, "team-bot")
+        await broker.remove("team-bot", ALICE)
+        assert seen and loop_thread not in seen
+
+    async def test_rotation_during_login_is_not_cached(self, broker, cipher, sso):
+        await broker.register("team-bot", cipher.encrypt(CREDS), ALICE)
+
+        async def login_then_rotated(_creds):
+            broker._invalidate((ALICE.sub, "team-bot"))  # update() finished meanwhile
+            return _bundle()
+
+        sso.login.side_effect = login_then_rotated
+        with pytest.raises(SALoginFailed):
+            await broker.get_token(ALICE, "team-bot")
+        assert broker._cache == {}

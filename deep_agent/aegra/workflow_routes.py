@@ -374,7 +374,7 @@ async def update_workflow(
     schedule_owner = await _require_manager(request, workflow_id)
     if req.service_account is not None:
         # The Worker reads the owner's folder, so the SA must be the owner's.
-        identity.authorizer.authorize_sa_for(schedule_owner, req.service_account)
+        await identity.authorizer.authorize_sa_for(schedule_owner, req.service_account)
     cron = req.cron
     if req.schedule and req.schedule.cron:
         cron = req.schedule.cron
