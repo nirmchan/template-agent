@@ -411,3 +411,12 @@ class TestAgentScoping:
         mock_client.list_schedules = mock_list
         result = await list_workflows()
         assert [w["id"] for w in result["workflows"]] == ["sched-mine"]
+
+
+class TestUpdateServiceAccount:
+    async def test_cannot_clear_service_account(self):
+        result = await update_workflow("daily", service_account="")
+        assert result == {
+            "status": "error",
+            "message": "service_account cannot be cleared",
+        }
