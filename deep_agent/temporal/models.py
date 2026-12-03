@@ -19,7 +19,7 @@ class AgentCall(BaseModel):
     """Input for one agent step of a scheduled run."""
 
     agent: str
-    org: str = "aurora"
+    org: str = ""
     environment: str = "preprod"
     message: str
     timeout: int = 300
@@ -50,9 +50,9 @@ class PollInput(BaseModel):
     """Input for polling agent run status."""
 
     auth: RunAuth
-    agent: str
-    org: str = "aurora"
-    environment: str = "preprod"
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
     thread_id: str
     run_id: str
 
@@ -68,9 +68,9 @@ class ResultInput(BaseModel):
     """Input for getting agent result."""
 
     auth: RunAuth
-    agent: str
-    org: str = "aurora"
-    environment: str = "preprod"
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
     thread_id: str
 
 

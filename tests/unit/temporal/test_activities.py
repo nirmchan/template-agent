@@ -228,3 +228,32 @@ class TestHelpers:
             async with activities._agent(AUTH) as client:
                 assert str(client.base_url) == "http://127.0.0.1:5002"
                 assert client.headers["x-delegation-ticket"] == "t"
+
+
+class TestDirectInvokeBehaviour:
+    """Behaviour first covered by #517's tests, on the per-owner path."""
+
+    async def test_missing_run_id_is_a_clear_error(self, agent, activity_info):
+        agent.post = AsyncMock(side_effect=[_resp(200), _resp(200, {})])
+        agent.get = AsyncMock(return_value=_resp(200, []))
+        with pytest.raises(ApplicationError, match="no run_id"):
+            await activities.submit_agent_invoke(
+                AgentCall(agent="a", message="hi", auth=AUTH)
+            )
+
+    @pytest.mark.parametrize(("status", "retryable"), [(500, True), (401, False)])
+    async def test_poll_http_errors(self, agent, status, retryable):
+        agent.get = AsyncMock(return_value=_resp(status))
+        with pytest.raises(ApplicationError) as exc:
+            await activities.poll_agent_status(
+                PollInput(auth=AUTH, thread_id="t", run_id="r")
+            )
+        assert exc.value.non_retryable is (not retryable)
+
+    async def test_result_without_ai_message_falls_back(self, agent):
+        state = {"values": {"messages": [{"type": "human", "content": "q"}]}}
+        agent.get = AsyncMock(return_value=_resp(200, state))
+        result = await activities.get_agent_result(
+            ResultInput(auth=AUTH, thread_id="t")
+        )
+        assert result.output == "Agent completed"

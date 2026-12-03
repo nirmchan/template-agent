@@ -7,7 +7,6 @@ All tools share the same Temporal Client singleton.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,8 +18,6 @@ from deep_agent.temporal.identity import identity
 from deep_agent.temporal.identity.entities import Owner
 
 logger = structlog.get_logger()
-
-_AGENT_ENV = os.environ.get("AIF_AGENT_ENV", "preprod")
 
 _SCHED_PREFIX = "sched-"
 _MEMO_AGENT = "agent"
@@ -183,7 +180,7 @@ async def create_workflow(
             # Same values the vault path uses ("" when no org).
             "agent": namespace.agent,
             "org": namespace.org,
-            "environment": _AGENT_ENV,
+            "environment": temporal_config.agent_env,
             "timeout_minutes": timeout_minutes,
             "retries": retries,
             "schedule": {

@@ -127,7 +127,9 @@ async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
                 },
             )
             _raise_for_status(resp, "Run create")
-            run_id = resp.json()["run_id"]
+            run_id = resp.json().get("run_id", "")
+            if not run_id:
+                raise ApplicationError("Run create returned no run_id")
 
     activity.logger.info(
         "Scheduled run submitted", extra={"thread_id": thread_id, "run_id": run_id}
