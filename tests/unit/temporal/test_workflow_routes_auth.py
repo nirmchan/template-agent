@@ -124,10 +124,9 @@ class TestManage:
             resp = client.delete("/api/workflows/daily")
         assert resp.status_code == 200
 
-    def test_admin_changing_sa_checks_schedule_owners_folder(self, client, authorizer):
-        authorizer._resolver.resolve = AsyncMock(return_value=Caller(ALICE, "admins"))
+    def test_owner_changing_sa_checks_own_folder(self, client, authorizer):
         with (
-            _schedule_owned_by(BOB),
+            _schedule_owned_by(ALICE),
             patch.object(
                 workflow_routes, "_update_wf", AsyncMock(return_value={"status": "ok"})
             ),
@@ -136,7 +135,18 @@ class TestManage:
                 "/api/workflows/daily", json={"service_account": "team-bot"}
             )
         assert resp.status_code == 200
-        authorizer._broker.ensure_can_use.assert_called_once_with("team-bot", BOB)
+        authorizer._broker.ensure_can_use.assert_called_once_with("team-bot", ALICE)
+
+    def test_admin_role_cannot_edit_someone_elses_schedule(self, client, authorizer):
+        authorizer._resolver.resolve = AsyncMock(return_value=Caller(ALICE, "admins"))
+        update = AsyncMock()
+        with (
+            _schedule_owned_by(BOB),
+            patch.object(workflow_routes, "_update_wf", update),
+        ):
+            resp = client.put("/api/workflows/daily", json={"prompt": "changed"})
+        assert resp.status_code == 403
+        update.assert_not_awaited()
 
 
 class TestBulkOps:
@@ -214,7 +224,7 @@ class TestScheduleOwnerLookup:
         ("blueprint", "expected"),
         [
             ({"owner": {"sub": "bob-sub", "preferred_username": "bob"}}, "bob-sub"),
-            ({}, ""),  # created before owners were recorded → admins only
+            ({}, ""),  # created before owners were recorded → no owner
         ],
     )
     async def test_reads_owner_from_blueprint(self, blueprint, expected):
