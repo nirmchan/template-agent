@@ -97,13 +97,19 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     setup_otel_traces(_app, settings, logger)
     _verify_custom_thread_delete(_app)
 
-    from deep_agent.temporal.worker import start_worker, stop_worker
+    from deep_agent.temporal.config import temporal_config
 
-    start_worker()
+    if temporal_config.enabled:
+        from deep_agent.temporal.worker import start_worker
+
+        start_worker()
 
     yield
 
-    await stop_worker()
+    if temporal_config.enabled:
+        from deep_agent.temporal.worker import stop_worker as _stop_worker
+
+        await _stop_worker()
 
 
 def _verify_custom_thread_delete(application: FastAPI) -> None:
@@ -252,9 +258,14 @@ app.include_router(eval_router)
 app.include_router(eval_mgmt_router)
 app.include_router(upload_router)
 
-from deep_agent.aegra.workflow_routes import router as workflow_router  # noqa: E402
+from deep_agent.temporal.config import temporal_config as _temporal_cfg  # noqa: E402
 
-app.include_router(workflow_router)
+if _temporal_cfg.enabled:
+    from deep_agent.aegra.workflow_routes import (  # noqa: E402
+        router as workflow_router,
+    )
+
+    app.include_router(workflow_router)
 
 
 @app.get("/version")
