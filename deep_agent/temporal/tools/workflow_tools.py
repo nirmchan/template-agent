@@ -240,21 +240,23 @@ async def create_workflow(
         return {"status": "error", "message": str(e)}
 
 
-async def list_workflows() -> dict[str, Any]:
-    """List this agent's scheduled workflows."""
+async def list_workflows(created_by: str) -> dict[str, Any]:
+    """List the schedules ``created_by`` owns on this agent. Empty → none."""
     try:
         client = await get_temporal_client()
         workflows = []
         async for sched in await client.list_schedules():
-            if not sched.id.startswith(_SCHED_PREFIX):
+            if not created_by or not sched.id.startswith(_SCHED_PREFIX):
+                continue
+            note = sched.schedule.state.note if sched.schedule.state else ""
+            if _parse_note(note).get("created_by") != created_by:
                 continue
             if not belongs_to_agent(await sched.memo()):
                 continue
             next_runs = sched.info.next_action_times or []
             recent = sched.info.recent_actions or []
             paused = sched.schedule.state.paused if sched.schedule.state else False
-            note = sched.schedule.state.note if sched.schedule.state else ""
-            cron = note.split(" | ", 1)[1] if " | " in note else None
+            cron = _parse_note(note).get("cron")
             cron_exprs = (
                 sched.schedule.spec.cron_expressions if sched.schedule.spec else []
             )

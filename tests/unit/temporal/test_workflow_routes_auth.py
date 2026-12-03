@@ -253,3 +253,11 @@ class TestPerScheduleRoutesRequireManager:
     def test_non_owner_is_403(self, client, method, path):
         with _schedule_owned_by(BOB):
             assert getattr(client, method)(path).status_code == 403
+
+
+class TestListOwnerOnly:
+    def test_list_passes_callers_username(self, client):
+        lister = AsyncMock(return_value={"status": "success", "workflows": []})
+        with patch.object(workflow_routes, "_list_wf", lister):
+            assert client.get("/api/workflows").status_code == 200
+        lister.assert_awaited_once_with("alice")

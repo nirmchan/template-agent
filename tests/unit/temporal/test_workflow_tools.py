@@ -155,7 +155,7 @@ class TestListWorkflows:
         sched.info.next_action_times = []
         sched.info.recent_actions = []
         sched.schedule.state.paused = False
-        sched.schedule.state.note = "weekly | 0 9 * * MON"
+        sched.schedule.state.note = "weekly | 0 9 * * MON | jdoe"
         sched.schedule.spec.cron_expressions = []
 
         async def mock_list():
@@ -166,7 +166,7 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["status"] == "success"
         assert result["count"] == 1
         assert result["workflows"][0]["name"] == "weekly"
@@ -180,7 +180,7 @@ class TestListWorkflows:
         sched.info.next_action_times = []
         sched.info.recent_actions = []
         sched.schedule.state.paused = True
-        sched.schedule.state.note = "paused | 0 0 * * *"
+        sched.schedule.state.note = "paused | 0 0 * * * | jdoe"
         sched.schedule.spec.cron_expressions = []
 
         async def mock_list():
@@ -191,7 +191,7 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["workflows"][0]["status"] == "paused"
 
     async def test_skips_non_sched_prefix(self, mock_client):
@@ -207,12 +207,12 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["count"] == 0
 
     async def test_error_handling(self, mock_client):
         mock_client.list_schedules = AsyncMock(side_effect=RuntimeError("fail"))
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["status"] == "error"
 
 
@@ -394,7 +394,7 @@ class TestAgentScoping:
             sched.info.next_action_times = []
             sched.info.recent_actions = []
             sched.schedule.state.paused = False
-            sched.schedule.state.note = f"{sched_id} | * * * * *"
+            sched.schedule.state.note = f"{sched_id} | * * * * * | jdoe"
             sched.schedule.spec.cron_expressions = []
             return sched
 
@@ -409,7 +409,7 @@ class TestAgentScoping:
             return _gen()
 
         mock_client.list_schedules = mock_list
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert [w["id"] for w in result["workflows"]] == ["sched-mine"]
 
 
@@ -420,3 +420,44 @@ class TestUpdateServiceAccount:
             "status": "error",
             "message": "service_account cannot be cleared",
         }
+
+
+class TestListIsOwnerOnly:
+    async def test_only_callers_schedules_are_listed(self, mock_client):
+        def make(sched_id, created_by):
+            sched = MagicMock()
+            sched.id = sched_id
+            sched.memo = AsyncMock(return_value={})
+            sched.info.next_action_times = []
+            sched.info.recent_actions = []
+            sched.schedule.state.paused = False
+            sched.schedule.state.note = f"{sched_id} | * * * * * | {created_by}"
+            sched.schedule.spec.cron_expressions = []
+            return sched
+
+        scheds = [make("sched-mine", "jdoe"), make("sched-bob", "bob")]
+
+        async def mock_list():
+            async def _gen():
+                for sched in scheds:
+                    yield sched
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        result = await list_workflows("jdoe")
+        assert [w["id"] for w in result["workflows"]] == ["sched-mine"]
+
+    async def test_empty_user_lists_nothing(self, mock_client):
+        legacy = MagicMock()
+        legacy.id = "sched-legacy"
+        legacy.schedule.state.note = "legacy | * * * * *"
+
+        async def mock_list():
+            async def _gen():
+                yield legacy
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        assert (await list_workflows(""))["workflows"] == []
