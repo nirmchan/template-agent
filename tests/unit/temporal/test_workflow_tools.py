@@ -9,6 +9,7 @@ from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _safe_literal,
     _to_schedule_id,
+    belongs_to_agent,
     create_workflow,
     delete_workflow,
     list_workflows,
@@ -149,6 +150,7 @@ class TestCreateWorkflow:
 class TestListWorkflows:
     async def test_returns_workflows(self, mock_client):
         sched = MagicMock()
+        sched.memo = AsyncMock(return_value={})
         sched.id = "sched-weekly"
         sched.info.next_action_times = []
         sched.info.recent_actions = []
@@ -173,6 +175,7 @@ class TestListWorkflows:
 
     async def test_paused_workflow(self, mock_client):
         sched = MagicMock()
+        sched.memo = AsyncMock(return_value={})
         sched.id = "sched-paused"
         sched.info.next_action_times = []
         sched.info.recent_actions = []
@@ -193,6 +196,7 @@ class TestListWorkflows:
 
     async def test_skips_non_sched_prefix(self, mock_client):
         sched = MagicMock()
+        sched.memo = AsyncMock(return_value={})
         sched.id = "other-thing"
 
         async def mock_list():
@@ -342,3 +346,68 @@ class TestUpdateWorkflow:
         )
         result = await update_workflow("bad", prompt="x")
         assert result["status"] == "error"
+
+
+SALES = AgentNamespace(agent="sales-agent", org="acme")
+
+
+@pytest.fixture()
+def sales_agent():
+    container = MagicMock()
+    container.settings.namespace = SALES
+    with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+        yield
+
+
+class TestAgentScoping:
+    @pytest.mark.parametrize(
+        ("memo", "expected"),
+        [
+            ({"agent": "sales-agent", "org": "acme"}, True),
+            ({"agent": "hr-agent", "org": "acme"}, False),
+            ({"agent": "sales-agent", "org": "other"}, False),
+            ({"agent": "sales-agent", "org": ""}, False),
+            ({}, True),  # created before the memo existed
+        ],
+    )
+    def test_belongs_to_agent(self, sales_agent, memo, expected):
+        assert belongs_to_agent(memo) is expected
+
+    def test_agent_without_org(self):
+        container = MagicMock()
+        container.settings.namespace = AgentNamespace(agent="sales-agent")
+        with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+            assert belongs_to_agent({"agent": "sales-agent", "org": ""})
+            assert not belongs_to_agent({"agent": "sales-agent", "org": "acme"})
+
+    async def test_create_records_agent_memo(self, mock_client, sales_agent):
+        mock_client.create_schedule = AsyncMock()
+        await create_workflow("wf", "p", "* * * * *", "team-sa", OWNER)
+        memo = mock_client.create_schedule.call_args.kwargs["memo"]
+        assert memo == {"agent": "sales-agent", "org": "acme"}
+
+    async def test_list_skips_other_agents(self, mock_client, sales_agent):
+        def make(sched_id, memo):
+            sched = MagicMock()
+            sched.id = sched_id
+            sched.memo = AsyncMock(return_value=memo)
+            sched.info.next_action_times = []
+            sched.info.recent_actions = []
+            sched.schedule.state.paused = False
+            sched.schedule.state.note = f"{sched_id} | * * * * *"
+            sched.schedule.spec.cron_expressions = []
+            return sched
+
+        mine = make("sched-mine", {"agent": "sales-agent", "org": "acme"})
+        theirs = make("sched-theirs", {"agent": "hr-agent", "org": "acme"})
+
+        async def mock_list():
+            async def _gen():
+                yield mine
+                yield theirs
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        result = await list_workflows()
+        assert [w["id"] for w in result["workflows"]] == ["sched-mine"]

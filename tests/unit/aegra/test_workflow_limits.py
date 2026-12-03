@@ -51,6 +51,7 @@ class TestCountUserWorkflows:
         mock_sched = AsyncMock()
         mock_sched.id = sched_id
         mock_sched.schedule.state.note = note
+        mock_sched.memo = AsyncMock(return_value={})
         return mock_sched
 
     def _make_client(self, schedules: list):
