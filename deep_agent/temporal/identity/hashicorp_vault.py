@@ -6,6 +6,15 @@ Layout (``prefix`` defaults to ``<org|_>/<agent>/sa``)::
 
 The pod authenticates as itself (static token or Kubernetes auth); the user
 only decides which folder is used, exactly as with ``LocalVault``.
+
+Vault policy the pod needs::
+
+    path "<mount>/data/<prefix>/*"     { capabilities = ["create", "read", "update"] }
+    path "<mount>/metadata/<prefix>/*" { capabilities = ["read", "list", "delete"] }
+
+Existence is decided by the metadata path: a key whose latest version was
+soft-deleted outside the app (``vault kv delete``, ``delete_version_after``)
+still has metadata, so it is treated as absent and purged or overwritten.
 """
 
 from __future__ import annotations
@@ -27,13 +36,16 @@ from deep_agent.temporal.identity.entities import ServiceAccountRecord
 from deep_agent.temporal.identity.errors import StoredRecordInvalid, VaultAccessDenied
 from deep_agent.temporal.identity.vault import (
     SecretStore,
+    is_valid_sa_name,
+    is_valid_user,
     validate_sa_name,
     validate_user,
 )
 
 logger = structlog.get_logger()
 
-_CAS_MISMATCH = 400  # check-and-set failed: the key already exists
+_CAS_MISMATCH = 400  # also used for other bad requests: check the body
+_CAS_MISMATCH_TEXT = "check-and-set"
 _NOT_FOUND = 404
 _FORBIDDEN = 403
 
@@ -76,7 +88,7 @@ class HashiCorpVaultStore(SecretStore):
 
     def read(self, user: str, sa_name: str) -> ServiceAccountRecord | None:
         """Read one record."""
-        resp = self._request("GET", self._data_path(user, sa_name))
+        resp = self._request("GET", self._data_path(user, sa_name), allow=(_NOT_FOUND,))
         if resp.status_code == _NOT_FOUND:
             return None
         try:
@@ -93,32 +105,57 @@ class HashiCorpVaultStore(SecretStore):
         )
 
     def create(self, user: str, record: ServiceAccountRecord) -> bool:
-        """Write only if absent (KV v2 check-and-set ``cas: 0``)."""
-        resp = self._request(
-            "POST",
-            self._data_path(user, record.sa_name),
-            json={"options": {"cas": 0}, "data": record.to_dict()},
-            allow=(_CAS_MISMATCH,),
-        )
-        return bool(resp.status_code != _CAS_MISMATCH)
+        """Write only if absent (KV v2 check-and-set).
+
+        A soft-deleted key keeps its version counter, so ``cas: 0`` fails; it
+        is then overwritten with ``cas`` set to its current version.
+        """
+        path = self._data_path(user, record.sa_name)
+        if self._cas_write(path, record, version=0):
+            return True
+        version = self._soft_deleted_version(user, record.sa_name)
+        return version is not None and self._cas_write(path, record, version)
+
+    def replace(
+        self, user: str, record: ServiceAccountRecord, expected: str | None = None
+    ) -> bool:
+        """Overwrite only if present (and matching ``expected``): check-and-set."""
+        path = self._data_path(user, record.sa_name)
+        current = self._request("GET", path, allow=(_NOT_FOUND,))
+        if current.status_code == _NOT_FOUND:
+            return False
+        try:
+            body = current.json()["data"]
+            version = int(body["metadata"]["version"])
+            stored = str(body["data"]["ciphertext"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise StoredRecordInvalid() from None
+        if expected is not None and stored != expected:
+            return False  # changed since it was read: keep the newer entry
+        return self._cas_write(path, record, version)
 
     def delete(self, user: str, sa_name: str) -> bool:
-        """Delete a record and all its versions."""
-        resp = self._request("GET", self._data_path(user, sa_name))
-        if resp.status_code == _NOT_FOUND:
+        """Delete a record and all its versions; True if a live record existed.
+
+        A soft-deleted leftover is purged too, so a later ``create`` succeeds.
+        """
+        metadata = self._metadata_path(user, sa_name)
+        if self._request("GET", metadata, allow=(_NOT_FOUND,)).status_code == (
+            _NOT_FOUND
+        ):
             return False
-        self._request("DELETE", self._metadata_path(user, sa_name))
-        return True
+        live = self._request("GET", self._data_path(user, sa_name), allow=(_NOT_FOUND,))
+        self._request("DELETE", metadata)
+        return bool(live.status_code != _NOT_FOUND)
 
     def records(self, user: str) -> list[ServiceAccountRecord]:
         """All records in the user's folder."""
-        names = [
-            k
-            for k in self._list(self._metadata_dir(validate_user(user)))
-            if not k.endswith("/")
-        ]
+        keys = self._list(self._metadata_dir(validate_user(user)))
         records = []
-        for name in sorted(names):
+        for name in sorted(k for k in keys if not k.endswith("/")):
+            if not is_valid_sa_name(name):  # written outside the app
+                logger.warning("sa_record_invalid", user=user)
+                continue
             try:
                 record = self.read(user, name)
             except StoredRecordInvalid:
@@ -130,9 +167,39 @@ class HashiCorpVaultStore(SecretStore):
 
     def users(self) -> list[str]:
         """Every user folder under this agent."""
-        return sorted(
-            k.rstrip("/") for k in self._list(self._metadata_dir()) if k.endswith("/")
+        folders = [k[:-1] for k in self._list(self._metadata_dir()) if k.endswith("/")]
+        return sorted(f for f in folders if is_valid_user(f))
+
+    # ── check-and-set helpers ────────────────────────────────────────────────
+
+    def _cas_write(self, path: str, record: ServiceAccountRecord, version: int) -> bool:
+        """Write only if the key is still at ``version``; False on a mismatch."""
+        resp = self._request(
+            "POST",
+            path,
+            json={"options": {"cas": version}, "data": record.to_dict()},
+            allow=(_CAS_MISMATCH,),
         )
+        if resp.status_code != _CAS_MISMATCH:
+            return True
+        if _CAS_MISMATCH_TEXT not in resp.text:
+            logger.error("vault_request_failed", method="POST", status=resp.status_code)
+            raise VaultAccessDenied()
+        return False
+
+    def _soft_deleted_version(self, user: str, sa_name: str) -> int | None:
+        """Current version of a key whose latest version is unreadable, else None."""
+        meta = self._request(
+            "GET", self._metadata_path(user, sa_name), allow=(_NOT_FOUND,)
+        )
+        if meta.status_code == _NOT_FOUND:
+            return None
+        if self.read(user, sa_name) is not None:
+            return None  # a live record: not ours to overwrite
+        try:
+            return int(meta.json()["data"]["current_version"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise StoredRecordInvalid() from None
 
     # ── paths ────────────────────────────────────────────────────────────────
 
@@ -152,7 +219,7 @@ class HashiCorpVaultStore(SecretStore):
     # ── HTTP + auth ──────────────────────────────────────────────────────────
 
     def _list(self, path: str) -> list[str]:
-        resp = self._request("LIST", path)
+        resp = self._request("LIST", path, allow=(_NOT_FOUND,))
         if resp.status_code == _NOT_FOUND:
             return []
         try:
@@ -164,7 +231,12 @@ class HashiCorpVaultStore(SecretStore):
     def _request(
         self, method: str, path: str, allow: tuple[int, ...] = (), **kwargs: Any
     ) -> httpx.Response:
-        """Authenticated call; one re-login on 403. 404 and ``allow`` are returned."""
+        """Authenticated call; one re-login on 403.
+
+        Only success and the ``allow`` statuses are returned; anything else,
+        including a 404 the caller did not ask for (e.g. a missing mount on a
+        write), is a 503.
+        """
         for attempt in range(2):
             try:
                 resp = self._http.request(
@@ -176,7 +248,7 @@ class HashiCorpVaultStore(SecretStore):
             if resp.status_code == _FORBIDDEN and attempt == 0 and self._cfg.k8s_role:
                 self._token_expires_at = 0.0  # token revoked or expired → log in again
                 continue
-            if resp.status_code in (_NOT_FOUND, *allow) or resp.is_success:
+            if resp.is_success or resp.status_code in allow:
                 return resp
             logger.error("vault_request_failed", method=method, status=resp.status_code)
             raise VaultAccessDenied()
