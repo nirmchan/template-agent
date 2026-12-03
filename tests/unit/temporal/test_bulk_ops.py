@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from deep_agent.temporal.identity.entities import AgentNamespace
 from deep_agent.temporal.tools.workflow_tools import (
     _owned_schedule_ids,
     delete_all_workflows,
@@ -18,9 +19,10 @@ from deep_agent.temporal.tools.workflow_tools import (
 )
 
 
-def _make_sched(sched_id: str, created_by: str = "alice"):
+def _make_sched(sched_id: str, created_by: str = "alice", memo=None):
     sched = MagicMock()
     sched.id = sched_id
+    sched.memo = AsyncMock(return_value=memo or {})
     sched.schedule.state.note = f"{sched_id} | * * * * * | {created_by}"
     return sched
 
@@ -50,6 +52,25 @@ class TestOwnedScheduleIds:
             ids = await _owned_schedule_ids("alice")
 
         assert ids == ["sched-wf1", "sched-wf2"]
+
+    @pytest.mark.asyncio
+    async def test_skips_other_agents_schedules(self):
+        mine = _make_sched("sched-wf1", "alice", {"agent": "sales-agent", "org": ""})
+        other_agent = _make_sched(
+            "sched-wf2", "alice", {"agent": "hr-agent", "org": ""}
+        )
+        client = _make_client([mine, other_agent])
+        container = MagicMock()
+        container.settings.namespace = AgentNamespace(agent="sales-agent")
+
+        with (
+            patch(
+                "deep_agent.temporal.tools.workflow_tools.get_temporal_client",
+                return_value=client,
+            ),
+            patch("deep_agent.temporal.tools.workflow_tools.identity", container),
+        ):
+            assert await _owned_schedule_ids("alice") == ["sched-wf1"]
 
     @pytest.mark.asyncio
     async def test_empty_namespace(self):

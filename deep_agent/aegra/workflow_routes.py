@@ -30,6 +30,7 @@ from deep_agent.temporal.identity.entities import Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _to_schedule_id,
+    belongs_to_agent,
     count_user_workflows,
 )
 from deep_agent.temporal.tools.workflow_tools import (
@@ -81,7 +82,10 @@ def _check_temporal() -> None:
 
 
 async def _schedule_owner(workflow_id: str) -> Owner:
-    """Owner stored in the schedule. Empty ``sub`` (legacy) means admins only."""
+    """Owner stored in the schedule. Empty ``sub`` (legacy) means admins only.
+
+    404 if the schedule belongs to a different agent or org.
+    """
     _validate_name(workflow_id)
     try:
         client = await get_temporal_client()
@@ -90,6 +94,8 @@ async def _schedule_owner(workflow_id: str) -> Owner:
         if "not found" in str(exc).lower():
             raise HTTPException(status_code=404, detail="Workflow not found") from None
         raise HTTPException(status_code=503, detail="Temporal unavailable") from None
+    if not belongs_to_agent(await desc.memo()):
+        raise HTTPException(status_code=404, detail="Workflow not found")
     owner = _decode_blueprint(desc.schedule.action).get("owner") or {}
     return Owner(**owner) if owner.get("sub") else Owner(sub="")
 

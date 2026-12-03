@@ -160,3 +160,26 @@ class TestBulkOps:
         with patch.object(workflow_routes, "_delete_all_wf", op):
             assert client.post("/api/workflows/delete-all").status_code == 403
         op.assert_not_awaited()
+
+
+class TestOtherAgentsSchedules:
+    async def test_schedule_of_another_agent_is_not_found(self):
+        from fastapi import HTTPException
+
+        desc = MagicMock()
+        desc.memo = AsyncMock(return_value={"agent": "hr-agent", "org": ""})
+        handle = MagicMock()
+        handle.describe = AsyncMock(return_value=desc)
+        temporal = MagicMock()
+        temporal.get_schedule_handle.return_value = handle
+        with (
+            patch.object(
+                workflow_routes,
+                "get_temporal_client",
+                AsyncMock(return_value=temporal),
+            ),
+            patch.object(workflow_routes, "belongs_to_agent", return_value=False),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await workflow_routes._schedule_owner("daily")
+        assert exc.value.status_code == 404

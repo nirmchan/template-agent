@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from typing import Any
 
 import structlog
@@ -22,6 +23,8 @@ logger = structlog.get_logger()
 _AGENT_ENV = os.environ.get("AIF_AGENT_ENV", "preprod")
 
 _SCHED_PREFIX = "sched-"
+_MEMO_AGENT = "agent"
+_MEMO_ORG = "org"
 
 
 def _to_schedule_id(name: str) -> str:
@@ -67,6 +70,26 @@ _OVERLAP_POLICIES = {
 }
 
 
+def agent_memo() -> dict[str, str]:
+    """Schedule memo recording which agent (and org) the schedule belongs to."""
+    namespace = identity.settings.namespace
+    return {_MEMO_AGENT: namespace.agent, _MEMO_ORG: namespace.org}
+
+
+def belongs_to_agent(memo: Mapping[str, Any]) -> bool:
+    """True unless the memo records a different agent or org.
+
+    Schedules created before the memo existed have neither key and count as
+    this agent's.
+    """
+    namespace = identity.settings.namespace
+    agent = memo.get(_MEMO_AGENT)
+    org = memo.get(_MEMO_ORG)
+    if agent is not None and agent != namespace.agent:
+        return False
+    return org is None or org == namespace.org
+
+
 def _parse_note(note: str) -> dict[str, str]:
     """Parse schedule note ``name | cron | created_by`` into a dict."""
     parts = note.split(" | ")
@@ -90,7 +113,7 @@ async def count_user_workflows(user_id: str) -> int:
 
 
 async def _owned_schedule_ids(created_by: str) -> list[str]:
-    """Schedule IDs whose note records ``created_by``. Empty → none."""
+    """This agent's schedule IDs whose note records ``created_by``. Empty → none."""
     if not created_by:
         return []
     client = await get_temporal_client()
@@ -100,7 +123,9 @@ async def _owned_schedule_ids(created_by: str) -> list[str]:
             continue
         state = getattr(getattr(sched, "schedule", None), "state", None)
         note = getattr(state, "note", "") or ""
-        if _parse_note(note).get("created_by") == created_by:
+        if _parse_note(note).get("created_by") != created_by:
+            continue
+        if belongs_to_agent(await sched.memo()):
             ids.append(sched.id)
     return ids
 
@@ -173,6 +198,7 @@ async def create_workflow(
 
         await client.create_schedule(
             id=schedule_id,
+            memo=agent_memo(),
             schedule=Schedule(
                 action=ScheduleActionStartWorkflow(
                     workflow="BlueprintWorkflow",
@@ -215,12 +241,14 @@ async def create_workflow(
 
 
 async def list_workflows() -> dict[str, Any]:
-    """List all scheduled workflows."""
+    """List this agent's scheduled workflows."""
     try:
         client = await get_temporal_client()
         workflows = []
         async for sched in await client.list_schedules():
             if not sched.id.startswith(_SCHED_PREFIX):
+                continue
+            if not belongs_to_agent(await sched.memo()):
                 continue
             next_runs = sched.info.next_action_times or []
             recent = sched.info.recent_actions or []
