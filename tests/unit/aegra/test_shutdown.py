@@ -14,7 +14,6 @@ from deep_agent.aegra.shutdown import (
     _close_redis,
     _drain,
     _shutdown_langfuse,
-    _shutdown_langfuse_sync,
     is_shutting_down,
     register_atexit,
     register_signal_handlers,
@@ -113,7 +112,7 @@ class TestRunShutdown:
             patch.object(shutdown_mod, "_clear_graph_cache", return_value="ok"),
             patch.object(shutdown_mod, "_close_redis", return_value="ok") as mock_redis,
         ):
-            result = await run_shutdown()
+            await run_shutdown()
 
         mock_redis.assert_called_once()
         assert shutdown_mod._shutdown_complete is True
@@ -552,3 +551,44 @@ class TestClosePostgresSync:
 
         assert "personalization" in result
         mock_pool.close.assert_awaited_once()
+
+
+class TestShutdownAndExit:
+    """B36: the process must really exit after the async shutdown."""
+
+    async def test_terminates_after_shutdown(self):
+        order: list[str] = []
+
+        async def fake_shutdown() -> dict[str, str]:
+            order.append("shutdown")
+            return {}
+
+        with (
+            patch.object(shutdown_mod, "run_shutdown", fake_shutdown),
+            patch.object(
+                shutdown_mod, "_terminate", lambda code: order.append(f"exit {code}")
+            ),
+        ):
+            await shutdown_mod._shutdown_and_exit()
+        assert order == ["shutdown", "exit 0"]
+
+    def test_terminate_flushes_then_os_exit(self):
+        with (
+            patch.object(shutdown_mod.os, "_exit") as os_exit,
+            patch("sys.stdout") as out,
+            patch("sys.stderr") as err,
+        ):
+            shutdown_mod._terminate(0)
+        out.flush.assert_called_once()
+        err.flush.assert_called_once()
+        os_exit.assert_called_once_with(0)
+
+    def test_terminate_exits_even_if_flush_fails(self):
+        with (
+            patch.object(shutdown_mod.os, "_exit") as os_exit,
+            patch("sys.stdout") as out,
+            patch("sys.stderr"),
+        ):
+            out.flush.side_effect = ValueError("closed")
+            shutdown_mod._terminate(3)
+        os_exit.assert_called_once_with(3)

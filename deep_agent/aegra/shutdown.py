@@ -176,12 +176,31 @@ def _handle_signal(signum: int, loop: asyncio.AbstractEventLoop) -> None:
 
 
 async def _shutdown_and_exit() -> None:
-    """Run graceful shutdown then terminate the process."""
+    """Run graceful shutdown then terminate the process.
+
+    Ends the process with ``os._exit`` rather than ``sys.exit``. This
+    handler replaces uvicorn's, so nothing else stops the server, and
+    ``sys.exit`` inside an asyncio task does not end the process: the
+    server kept serving 503s with its database closed and its Temporal
+    worker stopped, and ``uvicorn --reload`` never started the
+    replacement. Cleanup has already run, so skipping atexit is safe;
+    log streams are flushed first.
+    """
     await run_shutdown()
     logger.info("Shutdown complete — exiting")
+    _terminate(0)
+
+
+def _terminate(code: int) -> None:
+    """Flush stdout/stderr, then end the process immediately."""
     import sys
 
-    sys.exit(0)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001 - best effort before exit
+            pass
+    os._exit(code)
 
 
 _async_shutdown_started = False
