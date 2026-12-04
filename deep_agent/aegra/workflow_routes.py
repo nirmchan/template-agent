@@ -18,6 +18,7 @@ Routes:
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -155,6 +156,14 @@ class CreateWorkflowRequest(BaseModel):
     retries: int = Field(default=3, ge=1)
     schedule: ScheduleConfig | None = None
     notification: NotificationConfig | None = None
+    auto_approve: bool = Field(
+        default=False,
+        description="Auto-approve HITL tool interrupts during headless execution",
+    )
+    consent_accepted: bool = Field(
+        default=False,
+        description="User must accept responsibility for automated execution",
+    )
 
 
 class UpdateWorkflowRequest(BaseModel):
@@ -214,6 +223,16 @@ async def create_workflow(
     """Create a schedule. The caller becomes the owner; an SA is required."""
     _check_temporal()
     _validate_name(req.name)
+    errors: list[str] = []
+    if not req.consent_accepted:
+        errors.append(
+            "You must accept the consent to use agent by SA triggering this workflow."
+        )
+    if req.auto_approve and not req.consent_accepted:
+        errors.append("Consent is required when auto-approve is enabled.")
+    if errors:
+        raise HTTPException(status_code=400, detail=" ".join(errors))
+
     owner = await identity.authorizer.authorize_schedule(request, req.service_account)
 
     from deep_agent.headless.preflight import unattended_blockers
@@ -252,6 +271,12 @@ async def create_workflow(
             detail=f"Invalid overlap_policy '{overlap_policy}'. Must be one of: {', '.join(sorted(_VALID_OVERLAP_POLICIES))}",
         )
 
+    consent = {
+        "accepted_by": owner.ldap_uid,
+        "accepted_at": datetime.now(UTC).isoformat(),
+        "auto_approve": req.auto_approve,
+    }
+
     result = await _create_wf(
         req.name,
         req.prompt,
@@ -266,6 +291,8 @@ async def create_workflow(
         overlap_policy=overlap_policy,
         paused=paused,
         notification=req.notification.model_dump() if req.notification else None,
+        auto_approve=req.auto_approve,
+        consent=consent,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
@@ -357,6 +384,7 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
         "service_account": blueprint.get("service_account", ""),
         "timeout_minutes": blueprint.get("timeout_minutes", 30),
         "retries": blueprint.get("retries", 3),
+        "auto_approve": blueprint.get("auto_approve", False),
         "paused": (desc.schedule.state.paused if desc.schedule.state else False),
         "schedule": {
             "cron": cron,

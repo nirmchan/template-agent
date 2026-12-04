@@ -141,11 +141,16 @@ async def create_workflow(
     overlap_policy: str = "skip",
     paused: bool = False,
     notification: dict[str, Any] | None = None,
+    auto_approve: bool = False,
+    consent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a schedule that runs the agent on ``cron``.
 
     ``owner`` comes from the caller's validated JWT; ``created_by`` in the
     schedule note is derived from it.
+
+    ``auto_approve`` (opt-in) lets headless runs approve tool calls under the
+    agent-level policy; ``consent`` is the audit record of who accepted it.
     """
     from deep_agent.headless.preflight import unattended_blockers
 
@@ -197,6 +202,8 @@ async def create_workflow(
         }
         if notification:
             blueprint["notification"] = notification
+        blueprint["auto_approve"] = auto_approve
+        blueprint["consent"] = consent or {}
 
         await client.create_schedule(
             id=schedule_id,

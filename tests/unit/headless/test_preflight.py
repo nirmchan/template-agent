@@ -49,7 +49,11 @@ class TestEnforcement:
         request = MagicMock()
         request.headers = {"authorization": "Bearer x"}
         req = CreateWorkflowRequest(
-            name="wf", prompt="hi", cron="0 9 * * *", service_account="sa"
+            consent_accepted=True,
+            name="wf",
+            prompt="hi",
+            cron="0 9 * * *",
+            service_account="sa",
         )
         identity = MagicMock()
         identity.authorizer.authorize_schedule = AsyncMock(return_value=Owner(sub="u1"))

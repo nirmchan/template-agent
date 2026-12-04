@@ -144,7 +144,9 @@ class TestCreateWorkflowLimit:
         request = self._make_request()
         from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
 
-        req = CreateWorkflowRequest(name="new-wf", prompt="hello", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            consent_accepted=True, name="new-wf", prompt="hello", cron="0 9 * * *"
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -168,7 +170,9 @@ class TestCreateWorkflowLimit:
         request = self._make_request()
         from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
 
-        req = CreateWorkflowRequest(name="new-wf", prompt="hello", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            consent_accepted=True, name="new-wf", prompt="hello", cron="0 9 * * *"
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -195,7 +199,9 @@ class TestCreateWorkflowLimit:
         request = self._make_request()
         from deep_agent.aegra.workflow_routes import CreateWorkflowRequest
 
-        req = CreateWorkflowRequest(name="new-wf", prompt="hello", cron="0 9 * * *")
+        req = CreateWorkflowRequest(
+            consent_accepted=True, name="new-wf", prompt="hello", cron="0 9 * * *"
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),

@@ -60,6 +60,7 @@ class TestCreate:
             resp = client.post(
                 "/api/workflows",
                 json={
+                    "consent_accepted": True,
                     "name": "daily",
                     "prompt": "hi",
                     "cron": "0 3 * * *",
@@ -70,10 +71,53 @@ class TestCreate:
         assert resp.status_code == 200
         assert create.await_args.args[4] == ALICE
 
+    def test_consent_required(self, client):
+        create = AsyncMock(return_value={"status": "success"})
+        with patch.object(workflow_routes, "_create_wf", create):
+            resp = client.post(
+                "/api/workflows",
+                json={
+                    "name": "daily",
+                    "prompt": "hi",
+                    "cron": "0 3 * * *",
+                    "service_account": "team-bot",
+                    "auto_approve": True,
+                },
+            )
+        assert resp.status_code == 400
+        assert "consent" in resp.json()["detail"].lower()
+        create.assert_not_awaited()
+
+    def test_consent_recorded_with_caller_and_auto_approve(self, client):
+        create = AsyncMock(return_value={"status": "success"})
+        with patch.object(workflow_routes, "_create_wf", create):
+            resp = client.post(
+                "/api/workflows",
+                json={
+                    "consent_accepted": True,
+                    "auto_approve": True,
+                    "name": "daily",
+                    "prompt": "hi",
+                    "cron": "0 3 * * *",
+                    "service_account": "team-bot",
+                },
+            )
+        assert resp.status_code == 200
+        kwargs = create.await_args.kwargs
+        assert kwargs["auto_approve"] is True
+        assert kwargs["consent"]["accepted_by"] == ALICE.ldap_uid
+        assert kwargs["consent"]["auto_approve"] is True
+        assert kwargs["consent"]["accepted_at"]
+
     def test_missing_sa_is_400(self, client):
         resp = client.post(
             "/api/workflows",
-            json={"name": "daily", "prompt": "hi", "cron": "* * * * *"},
+            json={
+                "name": "daily",
+                "prompt": "hi",
+                "cron": "* * * * *",
+                "consent_accepted": True,
+            },
         )
         assert resp.status_code == 400
 
@@ -82,6 +126,7 @@ class TestCreate:
         resp = client.post(
             "/api/workflows",
             json={
+                "consent_accepted": True,
                 "name": "d",
                 "prompt": "hi",
                 "cron": "* * * * *",
@@ -97,6 +142,7 @@ class TestDeveloperOnly:
         resp = client.post(
             "/api/workflows",
             json={
+                "consent_accepted": True,
                 "name": "d",
                 "prompt": "hi",
                 "cron": "* * * * *",

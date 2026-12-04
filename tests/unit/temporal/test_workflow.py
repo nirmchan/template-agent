@@ -8,7 +8,7 @@ from deep_agent.temporal.models import (
     ApprovalDecision,
     StepResponse,
 )
-from deep_agent.temporal.workflow import BlueprintWorkflow
+from deep_agent.temporal.workflow import BlueprintWorkflow, _approve_policy
 
 
 class TestBlueprintWorkflowResolve:
@@ -289,3 +289,20 @@ class TestThreadIdFromFailure:
             assert _thread_id_from_failure(exc) == "t2"
         assert _thread_id_from_failure(RuntimeError("plain")) == ""
         assert _thread_id_from_failure(ApplicationError("x", "not-a-dict")) == ""
+
+
+class TestApprovePolicyFromAutoApprove:
+    def test_absent_keeps_agent_policy(self):
+        assert _approve_policy({}) is None
+
+    def test_true_keeps_agent_policy(self):
+        assert _approve_policy({"auto_approve": True}) is None
+
+    def test_false_disables_auto_approval(self):
+        assert _approve_policy({"auto_approve": False}) == {"mode": "none"}
+
+    def test_explicit_policy_wins(self):
+        policy = {"mode": "allowlist", "tools": ["search"]}
+        assert (
+            _approve_policy({"auto_approve": False, "approve_policy": policy}) == policy
+        )

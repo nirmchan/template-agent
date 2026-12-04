@@ -39,7 +39,9 @@ class TestCreateWorkflowValidation:
     @pytest.mark.asyncio
     async def test_rejects_empty_cron(self):
         request = self._make_request()
-        req = CreateWorkflowRequest(name="test", prompt="hello", cron="")
+        req = CreateWorkflowRequest(
+            consent_accepted=True, name="test", prompt="hello", cron=""
+        )
 
         with (
             patch("deep_agent.aegra.auth.ENABLE_AUTH", False),
@@ -57,6 +59,7 @@ class TestCreateWorkflowValidation:
     async def test_accepts_cron_from_schedule(self):
         request = self._make_request()
         req = CreateWorkflowRequest(
+            consent_accepted=True,
             name="test",
             prompt="hello",
             cron="",
@@ -85,6 +88,7 @@ class TestCreateWorkflowValidation:
     async def test_rejects_invalid_overlap_policy(self):
         request = self._make_request()
         req = CreateWorkflowRequest(
+            consent_accepted=True,
             name="test",
             prompt="hello",
             cron="0 9 * * *",
@@ -107,6 +111,7 @@ class TestCreateWorkflowValidation:
     async def test_passes_all_fields_to_create(self):
         request = self._make_request()
         req = CreateWorkflowRequest(
+            consent_accepted=True,
             name="full-test",
             prompt="hello",
             description="A test workflow",

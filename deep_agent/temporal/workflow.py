@@ -59,6 +59,22 @@ def _thread_id_from_failure(exc: BaseException) -> str:
     return ""
 
 
+def _approve_policy(blueprint: dict) -> dict | None:
+    """Per-workflow approve policy, honouring the blueprint's ``auto_approve``.
+
+    An explicit ``approve_policy`` wins. ``auto_approve: false`` (opt-out, set
+    at creation with consent) maps to mode ``none`` so the run stops at the
+    first approval; ``true`` or absent (older schedules) keeps the agent-level
+    policy (HEADLESS_APPROVE_MODE/TOOLS).
+    """
+    explicit = blueprint.get("approve_policy")
+    if explicit is not None:
+        return explicit
+    if blueprint.get("auto_approve") is False:
+        return {"mode": "none"}
+    return None
+
+
 @workflow.defn
 class BlueprintWorkflow:
     """Single generic workflow that interprets a blueprint config dict."""
@@ -107,7 +123,7 @@ class BlueprintWorkflow:
                 timeout=timeout_s,
                 service_account=blueprint.get("service_account", ""),
                 workflow_name=self._state.workflow_name,
-                approve_policy=blueprint.get("approve_policy"),
+                approve_policy=_approve_policy(blueprint),
                 max_approvals=blueprint.get("max_approvals"),
             )
             self._state.current_step = "invoke"
@@ -146,7 +162,7 @@ class BlueprintWorkflow:
                     ),
                     workflow_name=self._state.workflow_name,
                     approve_policy=step.get(
-                        "approve_policy", blueprint.get("approve_policy")
+                        "approve_policy", _approve_policy(blueprint)
                     ),
                     max_approvals=step.get(
                         "max_approvals", blueprint.get("max_approvals")
