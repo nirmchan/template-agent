@@ -17,11 +17,13 @@ from temporalio.common import RetryPolicy
 with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
         run_agent_headless,
+        send_notification,
         update_thread_status,
     )
     from deep_agent.temporal.models import (
         AgentCall,
         ApprovalDecision,
+        NotificationInput,
         StatusUpdateInput,
         StepResponse,
         WorkflowState,
@@ -78,9 +80,15 @@ class BlueprintWorkflow:
 
     @workflow.run
     async def run(self, blueprint: dict) -> WorkflowState:
-        """Execute the blueprint — agent steps and optional approval gates."""
+        """Execute the blueprint and send notification on completion."""
         self._state.workflow_name = blueprint.get("name", "workflow")
+        self._blueprint = blueprint
+        result = await self._execute(blueprint)
+        await self._send_notification(result)
+        return result
 
+    async def _execute(self, blueprint: dict) -> WorkflowState:
+        """Execute the blueprint — agent steps and optional approval gates."""
         timeout_s = blueprint.get("timeout_minutes", 5) * 60
         max_attempts = max(int(blueprint.get("retries", 3)), 1)
         retry = RetryPolicy(
@@ -183,6 +191,52 @@ class BlueprintWorkflow:
 
         self._state.current_step = "completed"
         return self._state
+
+    async def _send_notification(self, state: WorkflowState) -> None:
+        """Send email notification based on workflow outcome."""
+        notification_config = self._blueprint.get("notification", {})
+        if not notification_config:
+            return
+
+        status = "success" if state.current_step == "completed" else "failed"
+        if status == "success" and not notification_config.get("on_success", True):
+            return
+        if status == "failed" and not notification_config.get("on_failure", True):
+            return
+
+        email_config = {}
+        if notification_config.get("email_enabled"):
+            email_config = {
+                "smtp_host": notification_config.get("email_smtp_host", ""),
+                "smtp_port": notification_config.get("email_smtp_port", "25"),
+                "from": notification_config.get("email_from", ""),
+                "recipients": notification_config.get("email_recipients", ""),
+            }
+
+        output_preview = ""
+        if state.step_outputs:
+            output_preview = list(state.step_outputs.values())[-1][:200]
+
+        try:
+            await workflow.execute_activity(
+                send_notification,
+                NotificationInput(
+                    workflow_name=state.workflow_name,
+                    status=status,
+                    error_message=state.error or "",
+                    output_preview=output_preview,
+                    notification_config={"email": email_config}
+                    if email_config
+                    else None,
+                ),
+                start_to_close_timeout=timedelta(seconds=15),
+                retry_policy=DEFAULT_RETRY,
+            )
+        except Exception:
+            workflow.logger.warning(
+                "notification_activity_failed",
+                workflow_name=state.workflow_name,
+            )
 
     async def _invoke_agent(self, call: AgentCall, retry: RetryPolicy) -> StepResponse:
         """Run one agent step and record its status on the thread.

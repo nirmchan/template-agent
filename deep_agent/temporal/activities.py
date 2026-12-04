@@ -20,6 +20,7 @@ from deep_agent.temporal.client import get_auth_provider
 from deep_agent.temporal.config import temporal_config
 from deep_agent.temporal.models import (
     AgentCall,
+    NotificationInput,
     StatusUpdateInput,
     StepResponse,
 )
@@ -172,3 +173,28 @@ async def run_agent_headless(call: AgentCall) -> StepResponse:
         extra={"thread_id": result.thread_id, "status": result.status, "error": error},
     )
     return StepResponse(step_id=call.agent, output="", error=error, raw=raw)
+
+
+@activity.defn
+async def send_notification(notification: NotificationInput) -> None:
+    """Send email notification for workflow status change."""
+    from deep_agent.temporal.notifications import send_workflow_notification
+
+    config = notification.notification_config or {}
+    email_config = config.get("email", {})
+
+    send_workflow_notification(
+        workflow_name=notification.workflow_name,
+        status=notification.status,
+        thread_id=notification.thread_id,
+        run_id=notification.run_id,
+        error_message=notification.error_message,
+        output_preview=notification.output_preview,
+        smtp_host=email_config.get("smtp_host", ""),
+        smtp_port=int(email_config.get("smtp_port", 0)),
+        smtp_from=email_config.get("from", ""),
+        smtp_to=email_config.get("recipients", ""),
+        smtp_user=email_config.get("smtp_user", ""),
+        smtp_password=email_config.get("smtp_password", ""),
+        smtp_use_tls=email_config.get("use_tls", False),
+    )

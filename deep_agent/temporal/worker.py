@@ -15,6 +15,7 @@ from temporalio.worker import Worker
 
 from deep_agent.temporal.activities import (
     run_agent_headless,
+    send_notification,
     update_thread_status,
 )
 from deep_agent.temporal.client import get_temporal_client
@@ -46,6 +47,7 @@ async def _run_worker() -> None:
                 activities=[
                     run_agent_headless,
                     update_thread_status,
+                    send_notification,
                 ],
                 graceful_shutdown_timeout=timedelta(
                     seconds=_GRACEFUL_SHUTDOWN_TIMEOUT_S
