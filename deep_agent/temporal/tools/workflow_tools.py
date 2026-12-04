@@ -7,16 +7,21 @@ All tools share the same Temporal Client singleton.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 import structlog
 
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.entities import Owner
 
 logger = structlog.get_logger()
 
 _SCHED_PREFIX = "sched-"
+_MEMO_AGENT = "agent"
+_MEMO_ORG = "org"
 
 
 def _to_schedule_id(name: str) -> str:
@@ -62,6 +67,26 @@ _OVERLAP_POLICIES = {
 }
 
 
+def agent_memo() -> dict[str, str]:
+    """Schedule memo recording which agent (and org) the schedule belongs to."""
+    namespace = identity.settings.namespace
+    return {_MEMO_AGENT: namespace.agent, _MEMO_ORG: namespace.org}
+
+
+def belongs_to_agent(memo: Mapping[str, Any]) -> bool:
+    """True unless the memo records a different agent or org.
+
+    Schedules created before the memo existed have neither key and count as
+    this agent's.
+    """
+    namespace = identity.settings.namespace
+    agent = memo.get(_MEMO_AGENT)
+    org = memo.get(_MEMO_ORG)
+    if agent is not None and agent != namespace.agent:
+        return False
+    return org is None or org == namespace.org
+
+
 def _parse_note(note: str) -> dict[str, str]:
     """Parse schedule note ``name | cron | created_by`` into a dict."""
     parts = note.split(" | ")
@@ -81,24 +106,33 @@ async def count_user_workflows(user_id: str) -> int:
     Raises on Temporal errors so the caller fails closed (denies creation)
     rather than silently allowing unlimited workflows.
     """
+    return len(await _owned_schedule_ids(user_id))
+
+
+async def _owned_schedule_ids(created_by: str) -> list[str]:
+    """This agent's schedule IDs whose note records ``created_by``. Empty → none."""
+    if not created_by:
+        return []
     client = await get_temporal_client()
-    count = 0
+    ids: list[str] = []
     async for sched in await client.list_schedules():
         if not sched.id.startswith(_SCHED_PREFIX):
             continue
         state = getattr(getattr(sched, "schedule", None), "state", None)
         note = getattr(state, "note", "") or ""
-        parsed = _parse_note(note)
-        if parsed.get("created_by") == user_id:
-            count += 1
-    return count
+        if _parse_note(note).get("created_by") != created_by:
+            continue
+        if belongs_to_agent(await sched.memo()):
+            ids.append(sched.id)
+    return ids
 
 
 async def create_workflow(
     name: str,
     prompt: str,
     cron: str,
-    service_account: str = "",
+    service_account: str,
+    owner: Owner,
     metadata: dict[str, Any] | None = None,
     timeout_minutes: int = 30,
     retries: int = 3,
@@ -107,14 +141,18 @@ async def create_workflow(
     overlap_policy: str = "skip",
     paused: bool = False,
     notification: dict[str, Any] | None = None,
-    created_by: str = "",
 ) -> dict[str, Any]:
-    """Create a scheduled workflow that runs the agent on a cron schedule."""
+    """Create a schedule that runs the agent on ``cron``.
+
+    ``owner`` comes from the caller's validated JWT; ``created_by`` in the
+    schedule note is derived from it.
+    """
     from deep_agent.headless.preflight import unattended_blockers
 
     blocker = unattended_blockers()
     if blocker:
         return {"status": "error", "message": blocker}
+    created_by = owner.ldap_uid
     try:
         client = await get_temporal_client()
         from temporalio.client import (
@@ -135,13 +173,18 @@ async def create_workflow(
         policy_name = _OVERLAP_POLICIES[overlap_policy]
         temporal_overlap = getattr(ScheduleOverlapPolicy, policy_name)
 
+        schedule_id = _to_schedule_id(name)
+        namespace = identity.settings.namespace
         blueprint: dict[str, Any] = {
             "name": name,
             "description": description,
             "prompt": prompt,
             "service_account": service_account,
-            "agent": temporal_config.agent_name,
-            "org": temporal_config.agent_org,
+            "owner": owner.as_claims(),
+            "schedule_id": schedule_id,
+            # Same values the vault path uses ("" when no org).
+            "agent": namespace.agent,
+            "org": namespace.org,
             "environment": temporal_config.agent_env,
             "timeout_minutes": timeout_minutes,
             "retries": retries,
@@ -155,9 +198,9 @@ async def create_workflow(
         if notification:
             blueprint["notification"] = notification
 
-        schedule_id = _to_schedule_id(name)
         await client.create_schedule(
             id=schedule_id,
+            memo=agent_memo(),
             schedule=Schedule(
                 action=ScheduleActionStartWorkflow(
                     workflow="BlueprintWorkflow",
@@ -199,19 +242,23 @@ async def create_workflow(
         return {"status": "error", "message": str(e)}
 
 
-async def list_workflows() -> dict[str, Any]:
-    """List all scheduled workflows."""
+async def list_workflows(created_by: str) -> dict[str, Any]:
+    """List the schedules ``created_by`` owns on this agent. Empty → none."""
     try:
         client = await get_temporal_client()
         workflows = []
         async for sched in await client.list_schedules():
-            if not sched.id.startswith(_SCHED_PREFIX):
+            if not created_by or not sched.id.startswith(_SCHED_PREFIX):
+                continue
+            note = sched.schedule.state.note if sched.schedule.state else ""
+            if _parse_note(note).get("created_by") != created_by:
+                continue
+            if not belongs_to_agent(await sched.memo()):
                 continue
             next_runs = sched.info.next_action_times or []
             recent = sched.info.recent_actions or []
             paused = sched.schedule.state.paused if sched.schedule.state else False
-            note = sched.schedule.state.note if sched.schedule.state else ""
-            cron = note.split(" | ", 1)[1] if " | " in note else None
+            cron = _parse_note(note).get("cron")
             cron_exprs = (
                 sched.schedule.spec.cron_expressions if sched.schedule.spec else []
             )
@@ -326,7 +373,12 @@ async def update_workflow(
     description: str | None = None,
     notification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Update an existing scheduled workflow's cron, prompt, or settings."""
+    """Update cron, prompt or settings.
+
+    ``service_account`` can change but not be cleared. The owner never changes.
+    """
+    if service_account is not None and not service_account:
+        return {"status": "error", "message": "service_account cannot be cleared"}
     try:
         client = await get_temporal_client()
         schedule_id = _to_schedule_id(name)
@@ -415,20 +467,10 @@ async def trigger_workflow(name: str) -> dict[str, Any]:
         }
 
 
-async def _list_schedule_ids() -> list[str]:
-    """List all sched-prefixed schedule IDs in this namespace."""
-    client = await get_temporal_client()
-    ids: list[str] = []
-    async for sched in await client.list_schedules():
-        if sched.id.startswith(_SCHED_PREFIX):
-            ids.append(sched.id)
-    return ids
-
-
-async def pause_all_workflows() -> dict[str, Any]:
-    """Pause all scheduled workflows using the single-workflow pause API."""
+async def pause_all_workflows(created_by: str) -> dict[str, Any]:
+    """Pause every schedule owned by ``created_by``; others are untouched."""
     try:
-        schedule_ids = await _list_schedule_ids()
+        schedule_ids = await _owned_schedule_ids(created_by)
         paused = 0
         errors: list[str] = []
         for sid in schedule_ids:
@@ -450,10 +492,10 @@ async def pause_all_workflows() -> dict[str, Any]:
         return {"status": "error", "message": str(e)}
 
 
-async def resume_all_workflows() -> dict[str, Any]:
-    """Resume all paused workflows using the single-workflow resume API."""
+async def resume_all_workflows(created_by: str) -> dict[str, Any]:
+    """Resume every schedule owned by ``created_by``; others are untouched."""
     try:
-        schedule_ids = await _list_schedule_ids()
+        schedule_ids = await _owned_schedule_ids(created_by)
         resumed = 0
         errors: list[str] = []
         for sid in schedule_ids:
@@ -475,10 +517,10 @@ async def resume_all_workflows() -> dict[str, Any]:
         return {"status": "error", "message": str(e)}
 
 
-async def delete_all_workflows() -> dict[str, Any]:
-    """Delete all scheduled workflows using the single-workflow delete API."""
+async def delete_all_workflows(created_by: str) -> dict[str, Any]:
+    """Delete every schedule owned by ``created_by``; others are untouched."""
     try:
-        schedule_ids = await _list_schedule_ids()
+        schedule_ids = await _owned_schedule_ids(created_by)
         deleted = 0
         errors: list[str] = []
         for sid in schedule_ids:

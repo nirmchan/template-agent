@@ -4,10 +4,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from deep_agent.temporal.identity.entities import AgentNamespace, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _safe_literal,
     _to_schedule_id,
+    belongs_to_agent,
     create_workflow,
     delete_workflow,
     list_workflows,
@@ -16,6 +18,8 @@ from deep_agent.temporal.tools.workflow_tools import (
     trigger_workflow,
     update_workflow,
 )
+
+OWNER = Owner(sub="owner-sub", email="jdoe@redhat.com", preferred_username="jdoe")
 
 
 class TestHelpers:
@@ -78,7 +82,9 @@ def mock_client():
 class TestCreateWorkflow:
     async def test_success(self, mock_client):
         mock_client.create_schedule = AsyncMock()
-        result = await create_workflow("weekly", "hello", "0 9 * * MON")
+        result = await create_workflow(
+            "weekly", "hello", "0 9 * * MON", "team-sa", OWNER
+        )
         assert result["status"] == "success"
         assert result["name"] == "weekly"
         assert result["cron"] == "0 9 * * MON"
@@ -87,7 +93,9 @@ class TestCreateWorkflow:
         mock_client.create_schedule = AsyncMock(
             side_effect=Exception("schedule already exists")
         )
-        result = await create_workflow("weekly", "hello", "0 9 * * MON")
+        result = await create_workflow(
+            "weekly", "hello", "0 9 * * MON", "team-sa", OWNER
+        )
         assert result["status"] == "error"
         assert "already exists" in result["message"]
 
@@ -95,14 +103,16 @@ class TestCreateWorkflow:
         mock_client.create_schedule = AsyncMock(
             side_effect=RuntimeError("connection lost")
         )
-        result = await create_workflow("weekly", "hello", "0 9 * * MON")
+        result = await create_workflow(
+            "weekly", "hello", "0 9 * * MON", "team-sa", OWNER
+        )
         assert result["status"] == "error"
         assert "connection lost" in result["message"]
 
     async def test_custom_timeout_retries(self, mock_client):
         mock_client.create_schedule = AsyncMock()
         result = await create_workflow(
-            "wf", "prompt", "* * * * *", timeout_minutes=60, retries=5
+            "wf", "prompt", "* * * * *", "team-sa", OWNER, timeout_minutes=60, retries=5
         )
         assert result["status"] == "success"
 
@@ -114,15 +124,38 @@ class TestCreateWorkflow:
         assert blueprint["timeout_minutes"] == 60
         assert blueprint["retries"] == 5
 
+    @pytest.mark.parametrize(
+        ("org", "vault_dir"),
+        [("acme", ("acme", "sales-agent")), ("", ("sales-agent",))],
+    )
+    async def test_blueprint_agent_org_match_vault_path(
+        self, mock_client, org, vault_dir
+    ):
+        namespace = AgentNamespace(agent="sales-agent", org=org)
+        mock_client.create_schedule = AsyncMock()
+        container = MagicMock()
+        container.settings.namespace = namespace
+        with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+            await create_workflow("wf", "p", "* * * * *", "team-sa", OWNER)
+
+        schedule = mock_client.create_schedule.call_args.kwargs["schedule"]
+        blueprint = (
+            schedule.action.args[0] if schedule.action.args else schedule.action.arg
+        )
+        assert blueprint["agent"] == "sales-agent"
+        assert blueprint["org"] == org  # "" when no org — never a default
+        assert namespace.path_parts == vault_dir
+
 
 class TestListWorkflows:
     async def test_returns_workflows(self, mock_client):
         sched = MagicMock()
+        sched.memo = AsyncMock(return_value={})
         sched.id = "sched-weekly"
         sched.info.next_action_times = []
         sched.info.recent_actions = []
         sched.schedule.state.paused = False
-        sched.schedule.state.note = "weekly | 0 9 * * MON"
+        sched.schedule.state.note = "weekly | 0 9 * * MON | jdoe"
         sched.schedule.spec.cron_expressions = []
 
         async def mock_list():
@@ -133,7 +166,7 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["status"] == "success"
         assert result["count"] == 1
         assert result["workflows"][0]["name"] == "weekly"
@@ -142,11 +175,12 @@ class TestListWorkflows:
 
     async def test_paused_workflow(self, mock_client):
         sched = MagicMock()
+        sched.memo = AsyncMock(return_value={})
         sched.id = "sched-paused"
         sched.info.next_action_times = []
         sched.info.recent_actions = []
         sched.schedule.state.paused = True
-        sched.schedule.state.note = "paused | 0 0 * * *"
+        sched.schedule.state.note = "paused | 0 0 * * * | jdoe"
         sched.schedule.spec.cron_expressions = []
 
         async def mock_list():
@@ -157,11 +191,12 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["workflows"][0]["status"] == "paused"
 
     async def test_skips_non_sched_prefix(self, mock_client):
         sched = MagicMock()
+        sched.memo = AsyncMock(return_value={})
         sched.id = "other-thing"
 
         async def mock_list():
@@ -172,12 +207,12 @@ class TestListWorkflows:
 
         mock_client.list_schedules = mock_list
 
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["count"] == 0
 
     async def test_error_handling(self, mock_client):
         mock_client.list_schedules = AsyncMock(side_effect=RuntimeError("fail"))
-        result = await list_workflows()
+        result = await list_workflows("jdoe")
         assert result["status"] == "error"
 
 
@@ -311,3 +346,118 @@ class TestUpdateWorkflow:
         )
         result = await update_workflow("bad", prompt="x")
         assert result["status"] == "error"
+
+
+SALES = AgentNamespace(agent="sales-agent", org="acme")
+
+
+@pytest.fixture()
+def sales_agent():
+    container = MagicMock()
+    container.settings.namespace = SALES
+    with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+        yield
+
+
+class TestAgentScoping:
+    @pytest.mark.parametrize(
+        ("memo", "expected"),
+        [
+            ({"agent": "sales-agent", "org": "acme"}, True),
+            ({"agent": "hr-agent", "org": "acme"}, False),
+            ({"agent": "sales-agent", "org": "other"}, False),
+            ({"agent": "sales-agent", "org": ""}, False),
+            ({}, True),  # created before the memo existed
+        ],
+    )
+    def test_belongs_to_agent(self, sales_agent, memo, expected):
+        assert belongs_to_agent(memo) is expected
+
+    def test_agent_without_org(self):
+        container = MagicMock()
+        container.settings.namespace = AgentNamespace(agent="sales-agent")
+        with patch("deep_agent.temporal.tools.workflow_tools.identity", container):
+            assert belongs_to_agent({"agent": "sales-agent", "org": ""})
+            assert not belongs_to_agent({"agent": "sales-agent", "org": "acme"})
+
+    async def test_create_records_agent_memo(self, mock_client, sales_agent):
+        mock_client.create_schedule = AsyncMock()
+        await create_workflow("wf", "p", "* * * * *", "team-sa", OWNER)
+        memo = mock_client.create_schedule.call_args.kwargs["memo"]
+        assert memo == {"agent": "sales-agent", "org": "acme"}
+
+    async def test_list_skips_other_agents(self, mock_client, sales_agent):
+        def make(sched_id, memo):
+            sched = MagicMock()
+            sched.id = sched_id
+            sched.memo = AsyncMock(return_value=memo)
+            sched.info.next_action_times = []
+            sched.info.recent_actions = []
+            sched.schedule.state.paused = False
+            sched.schedule.state.note = f"{sched_id} | * * * * * | jdoe"
+            sched.schedule.spec.cron_expressions = []
+            return sched
+
+        mine = make("sched-mine", {"agent": "sales-agent", "org": "acme"})
+        theirs = make("sched-theirs", {"agent": "hr-agent", "org": "acme"})
+
+        async def mock_list():
+            async def _gen():
+                yield mine
+                yield theirs
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        result = await list_workflows("jdoe")
+        assert [w["id"] for w in result["workflows"]] == ["sched-mine"]
+
+
+class TestUpdateServiceAccount:
+    async def test_cannot_clear_service_account(self):
+        result = await update_workflow("daily", service_account="")
+        assert result == {
+            "status": "error",
+            "message": "service_account cannot be cleared",
+        }
+
+
+class TestListIsOwnerOnly:
+    async def test_only_callers_schedules_are_listed(self, mock_client):
+        def make(sched_id, created_by):
+            sched = MagicMock()
+            sched.id = sched_id
+            sched.memo = AsyncMock(return_value={})
+            sched.info.next_action_times = []
+            sched.info.recent_actions = []
+            sched.schedule.state.paused = False
+            sched.schedule.state.note = f"{sched_id} | * * * * * | {created_by}"
+            sched.schedule.spec.cron_expressions = []
+            return sched
+
+        scheds = [make("sched-mine", "jdoe"), make("sched-bob", "bob")]
+
+        async def mock_list():
+            async def _gen():
+                for sched in scheds:
+                    yield sched
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        result = await list_workflows("jdoe")
+        assert [w["id"] for w in result["workflows"]] == ["sched-mine"]
+
+    async def test_empty_user_lists_nothing(self, mock_client):
+        legacy = MagicMock()
+        legacy.id = "sched-legacy"
+        legacy.schedule.state.note = "legacy | * * * * *"
+
+        async def mock_list():
+            async def _gen():
+                yield legacy
+
+            return _gen()
+
+        mock_client.list_schedules = mock_list
+        assert (await list_workflows(""))["workflows"] == []

@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
 from deep_agent.aegra.workflow_routes import create_workflow, get_quota
+from deep_agent.temporal.identity.entities import Caller, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _parse_note,
     count_user_workflows,
 )
+
+OWNER = Owner(sub="u-1", email="test-user@example.com", preferred_username="test-user")
+
+
+@pytest.fixture(autouse=True)
+def authorized_developer():
+    """A developer with a usable service account (auth is tested elsewhere)."""
+    container = MagicMock()
+    container.authorizer.authorize_schedule = AsyncMock(return_value=OWNER)
+    container.authorizer.developer = AsyncMock(return_value=Caller(OWNER, None))
+    with patch("deep_agent.aegra.workflow_routes.identity", container):
+        yield container
 
 
 class TestParseNote:
@@ -38,6 +51,7 @@ class TestCountUserWorkflows:
         mock_sched = AsyncMock()
         mock_sched.id = sched_id
         mock_sched.schedule.state.note = note
+        mock_sched.memo = AsyncMock(return_value={})
         return mock_sched
 
     def _make_client(self, schedules: list):
@@ -269,3 +283,19 @@ class TestGetQuota:
 
         assert result["remaining"] == -1
         assert result["can_create"] is True
+
+    @pytest.mark.asyncio
+    async def test_counts_callers_own_schedules(self):
+        with (
+            patch("deep_agent.aegra.workflow_routes.temporal_config") as mock_cfg,
+            patch(
+                "deep_agent.aegra.workflow_routes.count_user_workflows",
+                new_callable=AsyncMock,
+                return_value=1,
+            ) as count,
+        ):
+            mock_cfg.enabled = True
+            mock_cfg.max_workflows_per_user = 2
+            await get_quota(self._make_request())
+
+        count.assert_awaited_once_with("test-user")

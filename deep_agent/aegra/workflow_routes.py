@@ -23,12 +23,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from deep_agent.aegra.auth_helpers import authenticated_user_id, memory_user_id
 from deep_agent.temporal.client import get_temporal_client
 from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.entities import Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
     _to_schedule_id,
+    belongs_to_agent,
     count_user_workflows,
 )
 from deep_agent.temporal.tools.workflow_tools import (
@@ -79,14 +81,31 @@ def _check_temporal() -> None:
         )
 
 
-async def _require_auth(request: Request) -> str:
-    """Require privileged role (owner/admin/builder) for workflow management.
+async def _schedule_owner(workflow_id: str) -> Owner:
+    """Owner stored in the schedule. Empty ``sub`` (legacy) means nobody can manage it.
 
-    Users with the 'user' role receive 403 Forbidden.
+    404 if the schedule belongs to a different agent or org.
     """
-    return await authenticated_user_id(
-        request, reject_anonymous=True, developer_only=True
-    )
+    _validate_name(workflow_id)
+    try:
+        client = await get_temporal_client()
+        desc = await client.get_schedule_handle(_to_schedule_id(workflow_id)).describe()
+    except Exception as exc:
+        if "not found" in str(exc).lower():
+            raise HTTPException(status_code=404, detail="Workflow not found") from None
+        raise HTTPException(status_code=503, detail="Temporal unavailable") from None
+    if not belongs_to_agent(await desc.memo()):
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    owner = _decode_blueprint(desc.schedule.action).get("owner") or {}
+    return Owner(**owner) if owner.get("sub") else Owner(sub="")
+
+
+async def _require_manager(request: Request, workflow_id: str) -> Owner:
+    """Allow the schedule owner only. Returns the owner."""
+    _check_temporal()
+    owner = await _schedule_owner(workflow_id)
+    await identity.authorizer.authorize_manage(request, owner.sub)
+    return owner
 
 
 def _validate_name(name: str) -> None:
@@ -128,7 +147,9 @@ class CreateWorkflowRequest(BaseModel):
     prompt: str
     cron: str = ""
     description: str = ""
-    service_account: str = ""
+    service_account: str = Field(
+        default="", description="Registered SA name (required)"
+    )
     metadata: dict = Field(default_factory=dict)
     timeout_minutes: int = Field(default=30, gt=0)
     retries: int = Field(default=3, ge=1)
@@ -173,12 +194,11 @@ class WorkflowRunSummary(BaseModel):
 
 @router.get("/quota")
 async def get_quota(request: Request) -> dict[str, Any]:
-    """Return the current user's workflow usage and limit."""
-    await _require_auth(request)
+    """Caller's workflow usage and limit (developers only)."""
     _check_temporal()
-    username = await memory_user_id(request)
+    caller = await identity.authorizer.developer(request)
     limit = temporal_config.max_workflows_per_user
-    used = await count_user_workflows(username)
+    used = await count_user_workflows(caller.owner.ldap_uid)
     return {
         "used": used,
         "limit": limit,
@@ -191,12 +211,10 @@ async def get_quota(request: Request) -> dict[str, Any]:
 async def create_workflow(
     request: Request, req: CreateWorkflowRequest
 ) -> dict[str, Any]:
-    """Create a new workflow schedule."""
-    await _require_auth(request)
+    """Create a schedule. The caller becomes the owner; an SA is required."""
     _check_temporal()
     _validate_name(req.name)
-
-    username = await memory_user_id(request)
+    owner = await identity.authorizer.authorize_schedule(request, req.service_account)
 
     from deep_agent.headless.preflight import unattended_blockers
 
@@ -206,7 +224,7 @@ async def create_workflow(
 
     limit = temporal_config.max_workflows_per_user
     if limit > 0:
-        used = await count_user_workflows(username)
+        used = await count_user_workflows(owner.ldap_uid)
         if used >= limit:
             raise HTTPException(
                 status_code=429,
@@ -239,6 +257,7 @@ async def create_workflow(
         req.prompt,
         cron,
         req.service_account,
+        owner,
         req.metadata,
         timeout_minutes=req.timeout_minutes,
         retries=req.retries,
@@ -247,7 +266,6 @@ async def create_workflow(
         overlap_policy=overlap_policy,
         paused=paused,
         notification=req.notification.model_dump() if req.notification else None,
-        created_by=username,
     )
     if result.get("status") == "error":
         status_code = 409 if "already exists" in result.get("message", "") else 500
@@ -259,10 +277,10 @@ async def create_workflow(
 async def list_workflows_route(
     request: Request,
 ) -> list[WorkflowSummary]:
-    """List all workflow schedules."""
-    await _require_auth(request)
+    """List the caller's own schedules (developers only)."""
+    caller = await identity.authorizer.developer(request)
     _check_temporal()
-    result = await _list_wf()
+    result = await _list_wf(caller.owner.ldap_uid)
     if result.get("status") == "error":
         raise HTTPException(status_code=500, detail=result["message"])
     workflows = result.get("workflows", [])
@@ -282,34 +300,32 @@ async def list_workflows_route(
 
 @router.post("/pause-all")
 async def pause_all(request: Request) -> dict[str, Any]:
-    """Pause all workflow schedules (agent undeploy lifecycle)."""
-    await _require_auth(request)
+    """Pause all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
-    return await _pause_all_wf()
+    caller = await identity.authorizer.developer(request)
+    return await _pause_all_wf(caller.owner.ldap_uid)
 
 
 @router.post("/resume-all")
 async def resume_all(request: Request) -> dict[str, Any]:
-    """Resume all paused workflow schedules (agent redeploy lifecycle)."""
-    await _require_auth(request)
+    """Resume all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
-    return await _resume_all_wf()
+    caller = await identity.authorizer.developer(request)
+    return await _resume_all_wf(caller.owner.ldap_uid)
 
 
 @router.post("/delete-all")
 async def delete_all(request: Request) -> dict[str, Any]:
-    """Delete all workflow schedules (agent deletion lifecycle)."""
-    await _require_auth(request)
+    """Delete all of the caller's schedules. Other users' are untouched."""
     _check_temporal()
-    return await _delete_all_wf()
+    caller = await identity.authorizer.developer(request)
+    return await _delete_all_wf(caller.owner.ldap_uid)
 
 
 @router.get("/{workflow_id}")
 async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
     """Get workflow details including blueprint prompt and settings."""
-    await _require_auth(request)
-    _check_temporal()
-    _validate_name(workflow_id)
+    await _require_manager(request, workflow_id)
     sid = _to_schedule_id(workflow_id)
     try:
         client = await get_temporal_client()
@@ -361,8 +377,10 @@ async def update_workflow(
     req: UpdateWorkflowRequest,
 ) -> dict[str, Any]:
     """Update an existing workflow's cron, prompt, or settings."""
-    await _require_auth(request)
-    _check_temporal()
+    schedule_owner = await _require_manager(request, workflow_id)
+    if req.service_account is not None:
+        # The Worker reads the owner's folder, so the SA must be the owner's.
+        await identity.authorizer.authorize_sa_for(schedule_owner, req.service_account)
     cron = req.cron
     if req.schedule and req.schedule.cron:
         cron = req.schedule.cron
@@ -385,41 +403,35 @@ async def update_workflow(
 @router.delete("/{workflow_id}")
 async def delete_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Delete a workflow schedule."""
-    await _require_auth(request)
-    _check_temporal()
+    await _require_manager(request, workflow_id)
     return await _delete_wf(workflow_id)
 
 
 @router.post("/{workflow_id}/trigger")
 async def trigger_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Trigger an immediate workflow run."""
-    await _require_auth(request)
-    _check_temporal()
+    await _require_manager(request, workflow_id)
     return await _trigger_wf(workflow_id)
 
 
 @router.post("/{workflow_id}/pause")
 async def pause_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Pause a workflow schedule."""
-    await _require_auth(request)
-    _check_temporal()
+    await _require_manager(request, workflow_id)
     return await _pause_wf(workflow_id)
 
 
 @router.post("/{workflow_id}/resume")
 async def resume_workflow(request: Request, workflow_id: str) -> dict[str, str]:
     """Resume a paused workflow schedule."""
-    await _require_auth(request)
-    _check_temporal()
+    await _require_manager(request, workflow_id)
     return await _resume_wf(workflow_id)
 
 
 @router.get("/{workflow_id}/runs", response_model=list[WorkflowRunSummary])
 async def list_runs(request: Request, workflow_id: str) -> list[WorkflowRunSummary]:
     """List past runs for a workflow."""
-    await _require_auth(request)
-    _check_temporal()
-    _validate_name(workflow_id)
+    await _require_manager(request, workflow_id)
     sid = _to_schedule_id(workflow_id)
     safe_sid = sid.replace("\\", "\\\\").replace('"', '\\"')
     try:
