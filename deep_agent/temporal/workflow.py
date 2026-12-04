@@ -12,6 +12,7 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from deep_agent.temporal.activities import (
@@ -43,6 +44,10 @@ DEFAULT_RETRY = RetryPolicy(
 )
 
 
+# Temporal failure type for a scheduled run that ended with an error.
+RUN_FAILED_ERROR_TYPE = "ScheduledRunFailed"
+
+
 @workflow.defn
 class BlueprintWorkflow:
     """Single generic workflow that interprets a blueprint config dict."""
@@ -66,16 +71,28 @@ class BlueprintWorkflow:
 
     @workflow.run
     async def run(self, blueprint: dict) -> WorkflowState:
-        """Execute the blueprint and send notification on completion."""
+        """Execute the blueprint and send notification on completion.
+
+        A run that ends with an error (failed step, identity failure,
+        timeout, rejection) fails the Temporal workflow after the
+        notification is sent. Returning normally would record it as
+        Completed, and the UI would report a failed run as successful.
+        """
         self._state.workflow_name = blueprint.get("name", "workflow")
         self._blueprint = blueprint
         result = await self._execute(blueprint)
         await self._send_notification(result)
+        if result.error:
+            raise ApplicationError(
+                result.error,
+                {"current_step": result.current_step},
+                type=RUN_FAILED_ERROR_TYPE,
+                non_retryable=True,
+            )
         return result
 
     async def _execute(self, blueprint: dict) -> WorkflowState:
         """Execute the blueprint — agent steps and optional approval gates."""
-
         timeout_s = blueprint.get("timeout_minutes", 5) * 60
         max_attempts = max(int(blueprint.get("retries", 3)), 1)
         retry = RetryPolicy(

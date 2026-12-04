@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from deep_agent.temporal.models import (
     ApprovalDecision,
@@ -10,7 +11,7 @@ from deep_agent.temporal.models import (
     StepResponse,
     SubmitResult,
 )
-from deep_agent.temporal.workflow import BlueprintWorkflow
+from deep_agent.temporal.workflow import RUN_FAILED_ERROR_TYPE, BlueprintWorkflow
 
 
 class TestBlueprintWorkflowResolve:
@@ -151,7 +152,11 @@ class TestBlueprintWorkflowRun:
             )
         )
 
-        result = await wf.run(blueprint)
+        with pytest.raises(ApplicationError) as failed:
+            await wf.run(blueprint)
+        result = wf._state
+        assert failed.value.type == RUN_FAILED_ERROR_TYPE
+        assert failed.value.non_retryable
 
         assert result.current_step == "failed"
         assert result.error == "LLM error"
@@ -192,7 +197,11 @@ class TestBlueprintWorkflowRun:
             )
         )
 
-        result = await wf.run(blueprint)
+        with pytest.raises(ApplicationError) as failed:
+            await wf.run(blueprint)
+        result = wf._state
+        assert failed.value.type == RUN_FAILED_ERROR_TYPE
+        assert failed.value.non_retryable
 
         assert result.current_step == "failed"
         assert len(result.steps_completed) == 0
@@ -278,7 +287,11 @@ class TestBlueprintWorkflowRun:
             )
         )
 
-        result = await wf.run(blueprint)
+        with pytest.raises(ApplicationError) as failed:
+            await wf.run(blueprint)
+        result = wf._state
+        assert failed.value.type == RUN_FAILED_ERROR_TYPE
+        assert failed.value.non_retryable
 
         assert result.current_step == "failed"
         assert "timed out" in result.error
@@ -307,9 +320,13 @@ class TestBlueprintWorkflowRun:
 
     async def test_missing_owner_fails_without_fallback(self):
         wf = BlueprintWorkflow()
-        result = await wf.run(
-            {"name": "legacy", "prompt": "hi", "service_account": "team-sa"}
-        )
+        with pytest.raises(ApplicationError) as failed:
+            await wf.run(
+                {"name": "legacy", "prompt": "hi", "service_account": "team-sa"}
+            )
+        result = wf._state
+        assert failed.value.type == RUN_FAILED_ERROR_TYPE
+        assert failed.value.non_retryable
         assert result.current_step == "failed"
         assert "service account" in result.error
         self._mock_wf.execute_activity.assert_not_called()
@@ -318,3 +335,37 @@ class TestBlueprintWorkflowRun:
         wf = BlueprintWorkflow()
         await wf._update_status("thread-1", "success")  # no owner → no activity
         self._mock_wf.execute_activity.assert_not_called()
+
+
+class TestRunOutcome:
+    """B37: a run that ends with an error must fail the Temporal workflow."""
+
+    @pytest.fixture(autouse=True)
+    def _patch_workflow(self):
+        with patch("deep_agent.temporal.workflow.workflow") as mock_wf:
+            mock_wf.run = lambda fn: fn
+            mock_wf.execute_activity = AsyncMock(side_effect=_mock_split_activities())
+            self._mock_wf = mock_wf
+            yield
+
+    async def test_error_raises_after_notification(self):
+        wf = BlueprintWorkflow()
+        order: list[str] = []
+
+        async def notify(state):
+            order.append("notify")
+
+        wf._send_notification = notify  # type: ignore[method-assign]
+        with pytest.raises(ApplicationError) as failed:
+            await wf.run({"name": "legacy", "prompt": "hi"})
+        assert order == ["notify"]
+        assert failed.value.type == RUN_FAILED_ERROR_TYPE
+        assert failed.value.non_retryable
+        assert "service account" in str(failed.value)
+        assert failed.value.details == ({"current_step": "failed"},)
+
+    async def test_success_returns_state(self):
+        wf = BlueprintWorkflow()
+        result = await wf.run({**AUTH, "name": "ok", "prompt": "hi"})
+        assert result.current_step == "completed"
+        assert result.error is None
