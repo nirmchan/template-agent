@@ -14,8 +14,10 @@ import structlog
 from temporalio.worker import Worker
 
 from deep_agent.temporal.activities import (
-    run_agent_headless,
+    get_agent_result,
+    poll_agent_status,
     send_notification,
+    submit_agent_invoke,
     update_thread_status,
 )
 from deep_agent.temporal.client import get_temporal_client
@@ -45,7 +47,9 @@ async def _run_worker() -> None:
                 task_queue=temporal_config.task_queue,
                 workflows=[BlueprintWorkflow],
                 activities=[
-                    run_agent_headless,
+                    submit_agent_invoke,
+                    poll_agent_status,
+                    get_agent_result,
                     update_thread_status,
                     send_notification,
                 ],

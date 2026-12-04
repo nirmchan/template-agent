@@ -19,7 +19,7 @@ from deep_agent.temporal.tools.workflow_tools import (
     update_workflow,
 )
 
-OWNER = Owner(sub="owner-sub", email="jdoe@redhat.com", preferred_username="jdoe")
+OWNER = Owner(sub="owner-sub", email="jdoe@example.com", preferred_username="jdoe")
 
 
 class TestHelpers:

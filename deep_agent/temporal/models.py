@@ -4,21 +4,28 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from deep_agent.temporal.identity.entities import Owner
+
+
+class RunAuth(BaseModel):
+    """Owner and SA for a scheduled run. No secrets: tokens are fetched per activity."""
+
+    owner: Owner
+    service_account: str
+    schedule_id: str = ""
+
 
 class AgentCall(BaseModel):
-    """Input for invoking an agent directly (same pod)."""
+    """Input for one agent step of a scheduled run."""
 
     agent: str
     org: str = ""
     environment: str = "preprod"
     message: str
     timeout: int = 300
-    service_account: str = ""
+    step_id: str = "invoke"
     workflow_name: str = ""
-    # Optional per-workflow auto-approve narrowing ({"mode", "tools"}); it can
-    # only narrow the agent-level policy (HEADLESS_APPROVE_MODE/TOOLS).
-    approve_policy: dict | None = None
-    max_approvals: int | None = None
+    auth: RunAuth
 
 
 class StepResponse(BaseModel):
@@ -31,23 +38,48 @@ class StepResponse(BaseModel):
     error: str | None = None
 
 
+class SubmitResult(BaseModel):
+    """Result from submitting an agent invoke."""
+
+    thread_id: str
+    run_id: str
+    invoke_data: dict | None = None
+
+
+class PollInput(BaseModel):
+    """Input for polling agent run status."""
+
+    auth: RunAuth
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
+    thread_id: str
+    run_id: str
+
+
+class PollResult(BaseModel):
+    """Result from polling agent run status."""
+
+    status: str
+    run_data: dict | None = None
+
+
+class ResultInput(BaseModel):
+    """Input for getting agent result."""
+
+    auth: RunAuth
+    agent: str = ""
+    org: str = ""
+    environment: str = ""
+    thread_id: str
+
+
 class StatusUpdateInput(BaseModel):
     """Input for updating thread metadata with workflow status."""
 
+    auth: RunAuth
     thread_id: str
     workflow_status: str
-
-
-class NotificationInput(BaseModel):
-    """Input for sending a workflow status notification."""
-
-    workflow_name: str
-    status: str
-    thread_id: str = ""
-    run_id: str = ""
-    error_message: str = ""
-    output_preview: str = ""
-    notification_config: dict | None = None
 
 
 class ApprovalDecision(BaseModel):
@@ -68,3 +100,15 @@ class WorkflowState(BaseModel):
     waiting_for_approval: bool = False
     approval: dict | None = None
     error: str | None = None
+
+
+class NotificationInput(BaseModel):
+    """Input for sending a workflow status notification."""
+
+    workflow_name: str
+    status: str
+    thread_id: str = ""
+    run_id: str = ""
+    error_message: str = ""
+    output_preview: str = ""
+    notification_config: dict | None = None

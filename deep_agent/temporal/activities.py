@@ -1,178 +1,203 @@
-"""Temporal activities — invoke agent directly (same pod).
+"""Temporal activities: run the agent in this pod as the owner, with the SA token.
 
-  - run_agent_headless: run the agent to completion, auto-approving HITL
-    pauses by policy (shared ``deep_agent.headless`` runner). Heartbeats
-    ``(thread_id, run_id)`` so a retried attempt resumes instead of
-    starting a duplicate run.
-  - update_thread_status: PATCH thread metadata with workflow_status
-
-The Worker calls the agent at localhost (same pod) with auth tokens
-so the agent can forward them to downstream services (MCP, SSO).
+Each activity opens its own short-lived session. Identity failures pause the
+schedule and fail the run without retry.
 """
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import httpx
+import structlog
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from deep_agent.temporal.client import get_auth_provider
-from deep_agent.temporal.config import temporal_config
+from deep_agent.temporal.identity import identity
+from deep_agent.temporal.identity.constants import LOOPBACK_HTTP_TIMEOUT_SECONDS
+from deep_agent.temporal.identity.entities import RunReference
+from deep_agent.temporal.identity.errors import IdentityError, SchedulingDisabled
+from deep_agent.temporal.identity.run_identity import ScheduledRunIdentity
 from deep_agent.temporal.models import (
     AgentCall,
     NotificationInput,
+    PollInput,
+    PollResult,
+    ResultInput,
+    RunAuth,
     StatusUpdateInput,
     StepResponse,
+    SubmitResult,
 )
+
+logger = structlog.get_logger()
+
+ASSISTANT_ID = "agent"
+_NON_RETRYABLE_HTTP = (401, 403, 404)
+
+
+def _loopback_url() -> str:
+    return f"http://127.0.0.1:{identity.settings.agent_port}"
+
+
+async def _pause_schedule(schedule_id: str, reason: str) -> None:
+    """Pause the schedule so it stops failing on every tick."""
+    if not schedule_id:
+        return
+    from deep_agent.temporal.client import get_temporal_client
+
+    try:
+        client = await get_temporal_client()
+        await client.get_schedule_handle(schedule_id).pause(note=reason)
+        logger.warning(
+            "schedule_paused_auth_failure", schedule_id=schedule_id, reason=reason
+        )
+    except Exception:
+        logger.exception("schedule_pause_failed", schedule_id=schedule_id)
+
+
+@asynccontextmanager
+async def _agent(
+    auth: RunAuth, timeout: int = LOOPBACK_HTTP_TIMEOUT_SECONDS
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Client for this pod's Aegra, authenticated as owner + SA."""
+    try:
+        async with identity.run_identity.headers(
+            auth.owner, auth.service_account
+        ) as headers:
+            async with httpx.AsyncClient(
+                base_url=_loopback_url(), headers=headers, timeout=timeout
+            ) as client:
+                yield client
+    except IdentityError as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        # A deployment misconfiguration is not the owner's fault: fail this run
+        # but keep the schedule active so it recovers once the config is fixed.
+        if not isinstance(exc, SchedulingDisabled):
+            await _pause_schedule(auth.schedule_id, reason)
+        raise ApplicationError(
+            reason, type=type(exc).__name__, non_retryable=True
+        ) from None
+
+
+def _raise_for_status(resp: httpx.Response, what: str) -> None:
+    if resp.is_success:
+        return
+    raise ApplicationError(
+        f"{what} failed with HTTP {resp.status_code}",
+        non_retryable=resp.status_code in _NON_RETRYABLE_HTTP,
+    )
+
+
+@activity.defn
+async def submit_agent_invoke(call: AgentCall) -> SubmitResult:
+    """Create the owner's thread and start a run. Safe to retry."""
+    info = activity.info()
+    run_ref = RunReference(
+        schedule_id=call.auth.schedule_id,
+        workflow_id=info.workflow_id,
+        workflow_run_id=info.workflow_run_id,
+        step_id=call.step_id,
+    )
+    thread_id = ScheduledRunIdentity.thread_id(run_ref)
+    metadata = ScheduledRunIdentity.thread_metadata(
+        call.auth.owner, call.auth.service_account, run_ref, call.workflow_name
+    )
+
+    async with _agent(call.auth) as client:
+        resp = await client.post(
+            "/threads",
+            json={
+                "thread_id": thread_id,
+                "if_exists": "do_nothing",
+                "metadata": metadata,
+            },
+        )
+        _raise_for_status(resp, "Thread create")
+
+        # On retry, reuse the run already started on this thread.
+        existing = await client.get(f"/threads/{thread_id}/runs")
+        runs = existing.json() if existing.is_success else []
+        if runs:
+            run_id = runs[0]["run_id"]
+        else:
+            resp = await client.post(
+                f"/threads/{thread_id}/runs",
+                json={
+                    "assistant_id": ASSISTANT_ID,
+                    "input": {"messages": [{"role": "human", "content": call.message}]},
+                    "metadata": metadata,
+                },
+            )
+            _raise_for_status(resp, "Run create")
+            run_id = resp.json().get("run_id", "")
+            if not run_id:
+                raise ApplicationError("Run create returned no run_id")
+
+    activity.logger.info(
+        "Scheduled run submitted", extra={"thread_id": thread_id, "run_id": run_id}
+    )
+    return SubmitResult(thread_id=thread_id, run_id=run_id)
+
+
+@activity.defn
+async def poll_agent_status(poll_input: PollInput) -> PollResult:
+    """Current run status."""
+    async with _agent(poll_input.auth) as client:
+        resp = await client.get(
+            f"/threads/{poll_input.thread_id}/runs/{poll_input.run_id}"
+        )
+        _raise_for_status(resp, "Poll")
+        run_data = resp.json()
+    return PollResult(status=run_data.get("status", "unknown"), run_data=run_data)
+
+
+@activity.defn
+async def get_agent_result(result_input: ResultInput) -> StepResponse:
+    """Last AI message in the thread."""
+    async with _agent(result_input.auth) as client:
+        resp = await client.get(f"/threads/{result_input.thread_id}/state")
+
+    if not resp.is_success:
+        return StepResponse(
+            step_id=result_input.agent,
+            error=f"State fetch failed (HTTP {resp.status_code})",
+        )
+
+    state = resp.json()
+    messages = state.get("values", {}).get("messages", [])
+    ai_msgs = [m for m in messages if isinstance(m, dict) and m.get("type") == "ai"]
+    output = ""
+    if ai_msgs:
+        content = ai_msgs[-1].get("content", "")
+        output = content if isinstance(content, str) else str(content)
+    return StepResponse(
+        step_id=result_input.agent, output=output or "Agent completed", raw=state
+    )
 
 
 @activity.defn
 async def update_thread_status(update: StatusUpdateInput) -> None:
-    """PATCH thread metadata with workflow_status (success/failed)."""
-    try:
-        auth = get_auth_provider()
-        headers = await auth.agent_headers()
-        headers["Content-Type"] = "application/json"
-
-        async with httpx.AsyncClient(
-            timeout=10, verify=temporal_config.ssl_verify
-        ) as client:
-            resp = await client.patch(
-                f"{temporal_config.agent_base_url}/threads/{update.thread_id}",
-                headers=headers,
-                json={"metadata": {"workflow_status": update.workflow_status}},
-            )
-
-        if resp.status_code == 200:
-            activity.logger.info(
-                "Thread status updated",
-                extra={
-                    "thread_id": update.thread_id,
-                    "workflow_status": update.workflow_status,
-                },
-            )
-        else:
-            activity.logger.warning(
-                "Thread status update failed",
-                extra={
-                    "thread_id": update.thread_id,
-                    "status": resp.status_code,
-                },
-            )
-    except Exception as exc:
-        activity.logger.warning(
-            "Thread status update error",
-            extra={"thread_id": update.thread_id, "error": str(exc)},
+    """Set ``workflow_status`` in thread metadata."""
+    async with _agent(update.auth) as client:
+        resp = await client.patch(
+            f"/threads/{update.thread_id}",
+            json={"metadata": {"workflow_status": update.workflow_status}},
         )
-
-
-# ---------------------------------------------------------------------------
-# Headless runner — one long-running activity with heartbeats
-# ---------------------------------------------------------------------------
-
-_NON_RETRYABLE_HTTP = (400, 401, 403, 404)
-
-
-def _resume_point(details: object) -> tuple[str, str] | None:
-    """Return ``(thread_id, run_id)`` from a previous attempt's heartbeat."""
-    if isinstance(details, (list, tuple)) and len(details) >= 2:
-        thread_id, run_id = details[0], details[1]
-        if (
-            isinstance(thread_id, str)
-            and isinstance(run_id, str)
-            and thread_id
-            and run_id
-        ):
-            return thread_id, run_id
-    return None
-
-
-@activity.defn
-async def run_agent_headless(call: AgentCall) -> StepResponse:
-    """Run the agent to completion, auto-approving HITL pauses by policy.
-
-    Stops (without retry) on MCP login prompts, disallowed tools, unknown
-    interrupts and ``max_approvals``; the reason is returned as the step error.
-    """
-    from deep_agent.headless.client import (
-        CallableToken,
-        LoopbackClient,
-        LoopbackError,
-        NoAuthToken,
-        TokenSource,
-    )
-    from deep_agent.headless.policy import (
-        ApprovePolicy,
-        agent_policy,
-        clamp_max_approvals,
-    )
-    from deep_agent.headless.runner import (
-        HeadlessRequest,
-        HeadlessRunner,
-        build_run_body,
-    )
-    from deep_agent.src.settings import settings
-
-    auth = get_auth_provider()
-    tokens: TokenSource = (
-        CallableToken(auth.agent_headers) if auth.enabled else NoAuthToken()
-    )
-    sa_username = call.service_account or temporal_config.sa_username
-    info = activity.info()
-    requested = ApprovePolicy(**call.approve_policy) if call.approve_policy else None
-    req = HeadlessRequest(
-        run_body=build_run_body(
-            message=call.message, configurable={"user_id": sa_username}
-        ),
-        metadata={
-            "user_identity": sa_username,
-            "source": "temporal_workflow",
-            "workflow_name": call.workflow_name,
-            "workflow_run_id": info.workflow_run_id,
-        },
-        policy=agent_policy().narrow(requested),
-        auto_approve=True,
-        max_approvals=clamp_max_approvals(call.max_approvals),
-        timeout_s=call.timeout,
-    )
-    resume_from = _resume_point(list(info.heartbeat_details or []))
-    # Last thread seen, so a failure can tell the workflow which thread to
-    # mark failed (it only learns the thread_id from a returned response).
-    seen = {"thread_id": resume_from[0] if resume_from else ""}
-
-    def _heartbeat(thread_id: str, run_id: str) -> None:
-        seen["thread_id"] = thread_id
-        activity.heartbeat(thread_id, run_id)
-
-    async with LoopbackClient(tokens) as client:
-        runner = HeadlessRunner(
-            client,
-            poll_interval=settings.HEADLESS_POLL_INTERVAL_SECONDS,
-            heartbeat=_heartbeat,
+    if resp.is_success:
+        activity.logger.info(
+            "Thread status updated",
+            extra={
+                "thread_id": update.thread_id,
+                "workflow_status": update.workflow_status,
+            },
         )
-        try:
-            result = await runner.run(req, resume_from=resume_from)
-        except LoopbackError as exc:
-            raise ApplicationError(
-                f"Agent call failed: {exc}",
-                {"thread_id": seen["thread_id"]},
-                non_retryable=exc.status_code in _NON_RETRYABLE_HTTP,
-            ) from exc
-
-    raw = result.as_dict()
-    if result.status == "success":
-        return StepResponse(
-            step_id=call.agent, output=result.output or "Agent completed", raw=raw
-        )
-    if result.stop_reason:
-        error = f"Stopped ({result.stop_reason.value}): {result.detail}"
     else:
-        error = f"Agent run {result.status}: {result.detail}"
-    activity.logger.warning(
-        "Headless run did not succeed",
-        extra={"thread_id": result.thread_id, "status": result.status, "error": error},
-    )
-    return StepResponse(step_id=call.agent, output="", error=error, raw=raw)
+        activity.logger.warning(
+            "Thread status update failed",
+            extra={"thread_id": update.thread_id, "status": resp.status_code},
+        )
 
 
 @activity.defn

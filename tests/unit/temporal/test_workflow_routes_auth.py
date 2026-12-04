@@ -16,8 +16,8 @@ from deep_agent.temporal.identity.errors import (
     ServiceAccountForbidden,
 )
 
-ALICE = Owner(sub="alice-sub", email="alice@redhat.com", preferred_username="alice")
-BOB = Owner(sub="bob-sub", email="bob@redhat.com", preferred_username="bob")
+ALICE = Owner(sub="alice-sub", email="alice@example.com", preferred_username="alice")
+BOB = Owner(sub="bob-sub", email="bob@example.com", preferred_username="bob")
 
 
 @pytest.fixture()
@@ -88,7 +88,7 @@ class TestCreate:
         assert "consent" in resp.json()["detail"].lower()
         create.assert_not_awaited()
 
-    def test_consent_recorded_with_caller_and_auto_approve(self, client):
+    def test_consent_recorded_with_caller(self, client):
         create = AsyncMock(return_value={"status": "success"})
         with patch.object(workflow_routes, "_create_wf", create):
             resp = client.post(
@@ -104,9 +104,8 @@ class TestCreate:
             )
         assert resp.status_code == 200
         kwargs = create.await_args.kwargs
-        assert kwargs["auto_approve"] is True
+        assert "auto_approve" not in kwargs  # ignored: runs never auto-approve
         assert kwargs["consent"]["accepted_by"] == ALICE.ldap_uid
-        assert kwargs["consent"]["auto_approve"] is True
         assert kwargs["consent"]["accepted_at"]
 
     def test_missing_sa_is_400(self, client):

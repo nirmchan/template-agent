@@ -156,13 +156,16 @@ class CreateWorkflowRequest(BaseModel):
     retries: int = Field(default=3, ge=1)
     schedule: ScheduleConfig | None = None
     notification: NotificationConfig | None = None
+    # Accepted for UI compatibility but ignored: scheduled runs act as the
+    # owner and tool approvals happen in the owner's /chat (#533).
     auto_approve: bool = Field(
         default=False,
-        description="Auto-approve HITL tool interrupts during headless execution",
+        description="Ignored. Scheduled runs never auto-approve tool calls.",
     )
     consent_accepted: bool = Field(
         default=False,
-        description="User must accept responsibility for automated execution",
+        description="Owner accepts that the workflow runs unattended as them "
+        "using the selected service account",
     )
 
 
@@ -223,15 +226,12 @@ async def create_workflow(
     """Create a schedule. The caller becomes the owner; an SA is required."""
     _check_temporal()
     _validate_name(req.name)
-    errors: list[str] = []
     if not req.consent_accepted:
-        errors.append(
-            "You must accept the consent to use agent by SA triggering this workflow."
+        raise HTTPException(
+            status_code=400,
+            detail="Accept the consent to let this workflow run unattended as you "
+            "using the selected service account.",
         )
-    if req.auto_approve and not req.consent_accepted:
-        errors.append("Consent is required when auto-approve is enabled.")
-    if errors:
-        raise HTTPException(status_code=400, detail=" ".join(errors))
 
     owner = await identity.authorizer.authorize_schedule(request, req.service_account)
 
@@ -274,7 +274,6 @@ async def create_workflow(
     consent = {
         "accepted_by": owner.ldap_uid,
         "accepted_at": datetime.now(UTC).isoformat(),
-        "auto_approve": req.auto_approve,
     }
 
     result = await _create_wf(
@@ -291,7 +290,6 @@ async def create_workflow(
         overlap_policy=overlap_policy,
         paused=paused,
         notification=req.notification.model_dump() if req.notification else None,
-        auto_approve=req.auto_approve,
         consent=consent,
     )
     if result.get("status") == "error":
@@ -384,7 +382,6 @@ async def get_workflow(request: Request, workflow_id: str) -> dict[str, Any]:
         "service_account": blueprint.get("service_account", ""),
         "timeout_minutes": blueprint.get("timeout_minutes", 30),
         "retries": blueprint.get("retries", 3),
-        "auto_approve": blueprint.get("auto_approve", False),
         "paused": (desc.schedule.state.paused if desc.schedule.state else False),
         "schedule": {
             "cron": cron,
