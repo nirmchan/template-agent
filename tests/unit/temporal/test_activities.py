@@ -196,8 +196,10 @@ class TestHelpers:
             await activities._pause_schedule("", "reason")
         get_client.assert_not_awaited()
 
-    async def test_pause_schedule_pauses_with_reason(self):
+    async def test_pause_schedule_pauses_with_reason_and_keeps_owner(self):
+        """B33: pausing must not overwrite created_by in the note."""
         handle = MagicMock()
+        handle.update = AsyncMock()
         handle.pause = AsyncMock()
         temporal = MagicMock()
         temporal.get_schedule_handle.return_value = handle
@@ -207,7 +209,17 @@ class TestHelpers:
         ):
             await activities._pause_schedule("sched-daily", "AccessDenied: gone")
         temporal.get_schedule_handle.assert_called_once_with("sched-daily")
-        handle.pause.assert_awaited_once_with(note="AccessDenied: gone")
+        handle.pause.assert_not_awaited()
+
+        updater = handle.update.await_args.args[0]
+        mock_input = MagicMock()
+        mock_input.description.schedule.state.paused = False
+        mock_input.description.schedule.state.note = "daily | 0 9 * * * | alice"
+        result = await updater(mock_input)
+        assert result.schedule.state.paused is True
+        assert result.schedule.state.note == (
+            "daily | 0 9 * * * | alice | paused: AccessDenied: gone"
+        )
 
     async def test_pause_failure_is_logged_not_raised(self):
         with patch(

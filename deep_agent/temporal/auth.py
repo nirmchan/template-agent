@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from typing import Any
 
 import httpx
 import structlog
@@ -131,14 +132,14 @@ class TemporalAuthProvider:
         async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
             resp = await client.post(self._token_url, data=data)
             resp.raise_for_status()
-            data = resp.json()
+            token: dict[str, Any] = resp.json()
 
-        self._agent_token = data["access_token"]
-        self._agent_refresh = data.get("refresh_token", "")
-        self._agent_expires_at = time.time() + data.get("expires_in", 300)
+        self._agent_token = token["access_token"]
+        self._agent_refresh = token.get("refresh_token", "")
+        self._agent_expires_at = time.time() + float(token.get("expires_in", 300))
         logger.info(
             "agent_token_acquired",
-            expires_in=data.get("expires_in", 300),
+            expires_in=token.get("expires_in", 300),
         )
 
     async def _temporal_token_grant(self) -> None:

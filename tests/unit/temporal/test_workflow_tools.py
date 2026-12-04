@@ -7,12 +7,15 @@ import pytest
 from deep_agent.temporal.identity.entities import AgentNamespace, Owner
 from deep_agent.temporal.tools.workflow_tools import (
     _decode_blueprint,
+    _parse_note,
     _safe_literal,
     _to_schedule_id,
     belongs_to_agent,
     create_workflow,
     delete_workflow,
     list_workflows,
+    note_with_pause_reason,
+    note_without_pause_reason,
     pause_workflow,
     resume_workflow,
     trigger_workflow,
@@ -88,6 +91,13 @@ class TestCreateWorkflow:
         assert result["status"] == "success"
         assert result["name"] == "weekly"
         assert result["cron"] == "0 9 * * MON"
+
+    async def test_workflow_id_is_plain(self, mock_client):
+        """B34: Temporal does not render Go templates in the workflow ID."""
+        mock_client.create_schedule = AsyncMock()
+        await create_workflow("weekly", "hello", "0 9 * * MON", "team-sa", OWNER)
+        schedule = mock_client.create_schedule.call_args.kwargs["schedule"]
+        assert schedule.action.id == "wf-weekly"
 
     async def test_already_exists(self, mock_client):
         mock_client.create_schedule = AsyncMock(
@@ -283,6 +293,48 @@ class TestResumeWorkflow:
         result = await updater(mock_input)
         assert result.schedule.state.paused is False
         assert result.schedule.state.note == "test | * * * * *"
+
+    async def test_callback_drops_auto_pause_reason(self, mock_client):
+        handle = AsyncMock()
+        mock_client.get_schedule_handle.return_value = handle
+        await resume_workflow("weekly")
+        updater = handle.update.call_args[0][0]
+
+        mock_input = MagicMock()
+        mock_input.description.schedule.state.note = (
+            "test | * * * * * | alice | paused: SALoginFailed: x"
+        )
+        result = await updater(mock_input)
+        assert result.schedule.state.note == "test | * * * * * | alice"
+
+
+class TestPauseReasonNote:
+    """B33: an automatic pause must keep created_by in the note."""
+
+    def test_keeps_ownership_fields(self):
+        note = note_with_pause_reason("daily | 0 9 * * * | alice", "AccessDenied: gone")
+        parsed = _parse_note(note)
+        assert parsed["created_by"] == "alice"
+        assert parsed["cron"] == "0 9 * * *"
+        assert parsed["paused_reason"] == "AccessDenied: gone"
+
+    def test_note_without_owner_does_not_shift_reason_into_created_by(self):
+        parsed = _parse_note(note_with_pause_reason("daily | 0 9 * * *", "boom"))
+        assert parsed["created_by"] == ""
+        assert parsed["paused_reason"] == "boom"
+
+    def test_replaces_previous_reason_and_sanitises_separator(self):
+        first = note_with_pause_reason("d | c | alice", "old")
+        second = note_with_pause_reason(first, "new | reason\nline")
+        assert _parse_note(second) == {
+            "name": "d", "cron": "c", "created_by": "alice",
+            "paused_reason": "new / reason line",
+        }  # fmt: skip
+
+    def test_without_reason_round_trip(self):
+        base = "d | c | alice"
+        assert note_without_pause_reason(note_with_pause_reason(base, "x")) == base
+        assert note_without_pause_reason(base) == base
 
 
 class TestTriggerWorkflow:

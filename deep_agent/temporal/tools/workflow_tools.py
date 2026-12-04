@@ -87,9 +87,13 @@ def belongs_to_agent(memo: Mapping[str, Any]) -> bool:
     return org is None or org == namespace.org
 
 
+_NOTE_SEP = " | "
+_PAUSED_TAG = "paused: "
+
+
 def _parse_note(note: str) -> dict[str, str]:
-    """Parse schedule note ``name | cron | created_by`` into a dict."""
-    parts = note.split(" | ")
+    """Parse schedule note ``name | cron | created_by [| paused: reason]``."""
+    parts = note.split(_NOTE_SEP)
     result: dict[str, str] = {}
     if len(parts) >= 1:
         result["name"] = parts[0]
@@ -97,7 +101,29 @@ def _parse_note(note: str) -> dict[str, str]:
         result["cron"] = parts[1]
     if len(parts) >= 3:
         result["created_by"] = parts[2]
+    if len(parts) >= 4 and parts[3].startswith(_PAUSED_TAG):
+        result["paused_reason"] = parts[3].removeprefix(_PAUSED_TAG)
     return result
+
+
+def note_with_pause_reason(note: str, reason: str) -> str:
+    """Add an automatic-pause reason to a note, keeping ``name | cron | created_by``.
+
+    The ownership fields must survive: listing, quota and bulk operations find a
+    user's schedules by ``created_by`` in the note.
+    """
+    parts = (note or "").split(_NOTE_SEP)[:3]
+    parts += [""] * (3 - len(parts))
+    clean = " ".join(reason.replace("|", "/").split())
+    return _NOTE_SEP.join([*parts, f"{_PAUSED_TAG}{clean}"])
+
+
+def note_without_pause_reason(note: str) -> str:
+    """Drop the automatic-pause reason (used on resume)."""
+    parts = (note or "").split(_NOTE_SEP)
+    if len(parts) >= 4 and parts[3].startswith(_PAUSED_TAG):
+        return _NOTE_SEP.join(parts[:3])
+    return note
 
 
 async def count_user_workflows(user_id: str) -> int:
@@ -210,7 +236,8 @@ async def create_workflow(
                 action=ScheduleActionStartWorkflow(
                     workflow="BlueprintWorkflow",
                     arg=blueprint,
-                    id=(f"wf-{name}-{{{{.ScheduledTime.Format `20060102-150405`}}}}"),
+                    # Temporal appends the scheduled time to this ID itself.
+                    id=f"wf-{name}",
                     task_queue=temporal_config.task_queue,
                 ),
                 spec=ScheduleSpec(
@@ -354,6 +381,9 @@ async def resume_workflow(name: str) -> dict[str, Any]:
             schedule = input.description.schedule
             if schedule.state:
                 schedule.state.paused = False
+                schedule.state.note = note_without_pause_reason(
+                    schedule.state.note or ""
+                )
             return ScheduleUpdate(schedule=schedule)
 
         await handle.update(_resume_updater)

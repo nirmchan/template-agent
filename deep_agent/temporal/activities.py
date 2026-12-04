@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 import structlog
@@ -45,11 +46,25 @@ async def _pause_schedule(schedule_id: str, reason: str) -> None:
     """Pause the schedule so it stops failing on every tick."""
     if not schedule_id:
         return
+    from temporalio.client import ScheduleUpdate
+
     from deep_agent.temporal.client import get_temporal_client
+    from deep_agent.temporal.tools.workflow_tools import note_with_pause_reason
+
+    async def _pause_updater(input: Any) -> ScheduleUpdate:
+        # Not handle.pause(note=...): that replaces the note, which holds
+        # created_by, and the schedule would vanish from its owner's list.
+        schedule = input.description.schedule
+        if schedule.state:
+            schedule.state.paused = True
+            schedule.state.note = note_with_pause_reason(
+                schedule.state.note or "", reason
+            )
+        return ScheduleUpdate(schedule=schedule)
 
     try:
         client = await get_temporal_client()
-        await client.get_schedule_handle(schedule_id).pause(note=reason)
+        await client.get_schedule_handle(schedule_id).update(_pause_updater)
         logger.warning(
             "schedule_paused_auth_failure", schedule_id=schedule_id, reason=reason
         )
