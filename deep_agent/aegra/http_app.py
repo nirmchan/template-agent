@@ -267,6 +267,10 @@ app.include_router(service_account_router)
 app.include_router(workflow_router)
 app.add_exception_handler(IdentityError, identity_error_handler)
 
+from deep_agent.aegra.invoke_routes import router as invoke_router  # noqa: E402
+
+app.include_router(invoke_router)
+
 
 @app.get("/version")
 def version() -> dict[str, str]:
