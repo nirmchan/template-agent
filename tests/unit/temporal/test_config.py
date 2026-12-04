@@ -144,15 +144,29 @@ class TestTemporalConfig:
         assert q2 == "aurora-hr--bot-tq"
         assert q1 != q2
 
-    def test_enabled_true_when_host_set(self):
-        with patch.dict(os.environ, {"TEMPORAL_HOST": "x:7233"}, clear=False):
+    def test_enabled_true_when_flag_and_host_set(self):
+        env = {"TEMPORAL_HOST": "x:7233", "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true"}
+        with patch.dict(os.environ, env, clear=False):
             cfg = TemporalConfig()
             assert cfg.enabled is True
 
     def test_enabled_false_when_host_empty(self):
-        with patch.dict(os.environ, {}, clear=False):
+        env = {"FEATURE_ENABLE_TEMPORAL_SUPPORT": "true"}
+        with patch.dict(os.environ, env, clear=False):
             os.environ.pop("TEMPORAL_HOST", None)
             os.environ.pop("TEMPORAL_ADDRESS", None)
+            cfg = TemporalConfig()
+            assert cfg.enabled is False
+
+    def test_enabled_false_when_flag_off(self):
+        env = {"TEMPORAL_HOST": "x:7233", "FEATURE_ENABLE_TEMPORAL_SUPPORT": "false"}
+        with patch.dict(os.environ, env, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.enabled is False
+
+    def test_enabled_false_when_flag_not_set(self):
+        with patch.dict(os.environ, {"TEMPORAL_HOST": "x:7233"}, clear=False):
+            os.environ.pop("FEATURE_ENABLE_TEMPORAL_SUPPORT", None)
             cfg = TemporalConfig()
             assert cfg.enabled is False
 

@@ -132,6 +132,9 @@ services:
       # a value in .env or your shell reaches the container as-is. `-` not
       # `:-`, same convention as above.
       - TEMPORAL_HOST=${TEMPORAL_HOST-}
+      # Temporal also needs the feature flag; `make container TEMPORAL=on` exports
+      # it as true unless you set it yourself.
+      - FEATURE_ENABLE_TEMPORAL_SUPPORT=${FEATURE_ENABLE_TEMPORAL_SUPPORT-}
       - POSTGRES_HOST=pgvector
       - POSTGRES_PORT=5432
       - POSTGRES_DB=template_agent

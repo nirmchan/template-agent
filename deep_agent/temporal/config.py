@@ -71,8 +71,12 @@ class TemporalConfig:
 
     @property
     def enabled(self) -> bool:
-        """True when TEMPORAL_HOST is set."""
-        return bool(self.host)
+        """True when FEATURE_ENABLE_TEMPORAL_SUPPORT=true and TEMPORAL_HOST is set."""
+        flag = os.environ.get("FEATURE_ENABLE_TEMPORAL_SUPPORT", "false").lower() in (
+            "true",
+            "1",
+        )
+        return flag and bool(self.host)
 
     @property
     def sa_username(self) -> str:

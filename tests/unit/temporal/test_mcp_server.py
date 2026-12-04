@@ -26,11 +26,17 @@ class TestMcpServer:
             assert "disabled" in captured.getvalue().lower()
 
     def test_main_runs_when_temporal_enabled(self) -> None:
-        """main() calls mcp.run() when TEMPORAL_HOST is set."""
+        """main() calls mcp.run() when the flag and TEMPORAL_HOST are set."""
         mock_mcp = MagicMock()
 
         with (
-            patch.dict("os.environ", {"TEMPORAL_HOST": "localhost:7233"}),
+            patch.dict(
+                "os.environ",
+                {
+                    "TEMPORAL_HOST": "localhost:7233",
+                    "FEATURE_ENABLE_TEMPORAL_SUPPORT": "true",
+                },
+            ),
             patch(
                 "deep_agent.temporal.mcp_server.create_mcp_server",
                 return_value=mock_mcp,

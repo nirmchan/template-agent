@@ -48,11 +48,17 @@ if [ -n "$CA_PEM" ]; then
 fi
 
 
-# Start Temporal MCP server with watchdog if TEMPORAL_HOST is set.
+# Start Temporal MCP server with watchdog if Temporal is enabled
+# (FEATURE_ENABLE_TEMPORAL_SUPPORT=true|1 and TEMPORAL_HOST set). Without the
+# flag the server exits at once and the watchdog would restart it forever.
 # The MCP server runs as a background process in the same container,
 # sharing the same image and env vars. The watchdog restarts it if it dies.
 # Future: convert to sidecar container for better isolation (see docs/SIDECAR-MIGRATION.md).
-if [ -n "$TEMPORAL_HOST" ]; then
+case "$(printf '%s' "${FEATURE_ENABLE_TEMPORAL_SUPPORT:-false}" | tr '[:upper:]' '[:lower:]')" in
+  true|1) TEMPORAL_FLAG_ON=1 ;;
+  *) TEMPORAL_FLAG_ON= ;;
+esac
+if [ -n "$TEMPORAL_HOST" ] && [ -n "$TEMPORAL_FLAG_ON" ]; then
   TEMPORAL_MCP_PORT="${TEMPORAL_MCP_PORT:-5003}"
   echo "INFO: Starting Temporal MCP server on port $TEMPORAL_MCP_PORT" >&2
   /app/.venv/bin/python -m deep_agent.temporal.mcp_server &

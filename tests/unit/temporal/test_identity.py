@@ -1132,6 +1132,13 @@ class TestCallerResolver:
         assert caller.ldap_role == "builders"
 
 
+@pytest.fixture()
+def _temporal_on(monkeypatch):
+    """Lifespan only starts Temporal when the feature flag and host are set."""
+    monkeypatch.setenv("FEATURE_ENABLE_TEMPORAL_SUPPORT", "true")
+    monkeypatch.setenv("TEMPORAL_HOST", "localhost:7233")
+
+
 class TestStartupHooks:
     def test_settings_property_loads_once(self):
         from deep_agent.temporal.identity import IdentityContainer
@@ -1144,6 +1151,7 @@ class TestStartupHooks:
             assert container.settings == "loaded"
         load.assert_called_once()
 
+    @pytest.mark.usefixtures("_temporal_on")
     async def test_lifespan_reencrypts_then_starts_worker(self):
         from deep_agent.aegra import http_app
 
@@ -1168,6 +1176,7 @@ class TestStartupHooks:
                 pass
         assert calls == ["reencrypt", "worker"]
 
+    @pytest.mark.usefixtures("_temporal_on")
     async def test_lifespan_continues_on_bad_role_config(self):
         from deep_agent.aegra import http_app
         from deep_agent.temporal.identity import IdentityContainer
@@ -1409,6 +1418,7 @@ class TestInvalidSettingsDisableSchedulingOnly:
         log.error.assert_called_once()
         assert "SCHEDULE_VAULT_BACKEND" in log.error.call_args.kwargs["reason"]
 
+    @pytest.mark.usefixtures("_temporal_on")
     async def test_lifespan_continues_with_invalid_backend(self):
         from deep_agent.aegra import http_app
         from deep_agent.temporal.identity import IdentityContainer

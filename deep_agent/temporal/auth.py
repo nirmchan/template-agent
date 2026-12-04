@@ -29,6 +29,7 @@ class TemporalAuthProvider:
         self._username = os.environ.get("TEMPORAL_AUTH_USERNAME", "")
         self._password = os.environ.get("TEMPORAL_AUTH_PASSWORD", "")
         self._scope = os.environ.get("TEMPORAL_AUTH_SCOPE", "openid email profile")
+        self._agent_grant_type = os.environ.get("TEMPORAL_AUTH_GRANT_TYPE", "password")
 
         # Explicit on/off for Temporal Server auth. Unset -> auto-detect from
         # dedicated TEMPORAL_SERVER_* client credentials (pre-#520 behaviour).
@@ -108,21 +109,27 @@ class TemporalAuthProvider:
         return {"authorization": f"Bearer {self._temporal_token}"}
 
     async def _agent_token_grant(self) -> None:
-        """Password grant for agent HTTP calls."""
-        logger.info("agent_token_acquiring", token_url=self._token_url)
+        """Acquire token for agent HTTP calls (TEMPORAL_AUTH_GRANT_TYPE)."""
+        grant_type = self._agent_grant_type
+        logger.info(
+            "agent_token_acquiring",
+            token_url=self._token_url,
+            grant_type=grant_type,
+        )
         ssl_verify = temporal_config.ssl_verify
+
+        data: dict[str, str] = {
+            "grant_type": grant_type,
+            "client_id": self._client_id,
+            "client_secret": self._client_secret,
+        }
+        if grant_type == "password":
+            data["username"] = self._username
+            data["password"] = self._password
+            data["scope"] = self._scope
+
         async with httpx.AsyncClient(timeout=15, verify=ssl_verify) as client:
-            resp = await client.post(
-                self._token_url,
-                data={
-                    "grant_type": "password",
-                    "client_id": self._client_id,
-                    "client_secret": self._client_secret,
-                    "username": self._username,
-                    "password": self._password,
-                    "scope": self._scope,
-                },
-            )
+            resp = await client.post(self._token_url, data=data)
             resp.raise_for_status()
             data = resp.json()
 

@@ -266,6 +266,29 @@ class TestPasswordGrant:
         assert auth._agent_token == "tok"
         assert auth._agent_refresh == "ref"
 
+    async def test_client_credentials_grant_omits_user_creds(
+        self, _auth_env, monkeypatch
+    ):
+        monkeypatch.setenv("TEMPORAL_AUTH_GRANT_TYPE", "client_credentials")
+        auth = TemporalAuthProvider()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"access_token": "t", "expires_in": 300}
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("deep_agent.temporal.auth.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_resp)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_client_cls.return_value = mock_client
+
+            await auth._agent_token_grant()
+
+        data = mock_client.post.call_args.kwargs["data"]
+        assert data["grant_type"] == "client_credentials"
+        assert "username" not in data
+        assert "password" not in data
+
 
 class TestClientCredentialsGrant:
     async def test_posts_correct_data(self, _auth_env):

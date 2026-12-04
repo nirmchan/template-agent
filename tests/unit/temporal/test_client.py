@@ -120,6 +120,16 @@ class TestEnsureNamespace:
 
         assert "existing-ns" in client_mod._namespace_ensured
 
+    async def test_handles_already_exists(self):
+        mock_client = MagicMock()
+        mock_client.workflow_service.register_namespace = AsyncMock(
+            side_effect=Exception('Namespace "test-ns" already exists')
+        )
+
+        await client_mod._ensure_namespace(mock_client, "test-ns")
+
+        assert "test-ns" in client_mod._namespace_ensured
+
     async def test_does_not_cache_on_failure(self):
         mock_client = MagicMock()
         mock_client.workflow_service.register_namespace = AsyncMock(

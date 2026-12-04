@@ -104,7 +104,9 @@ def create_mcp_server() -> Any:
 def main() -> None:
     """Run the Temporal MCP server as a standalone process."""
     if not temporal_config.enabled:
-        print("TEMPORAL_HOST not set — MCP server disabled.")
+        print(
+            "Temporal disabled (FEATURE_ENABLE_TEMPORAL_SUPPORT/TEMPORAL_HOST) — MCP server not started."
+        )
         return
 
     port = int(os.environ.get("TEMPORAL_MCP_PORT", "5003"))
