@@ -415,6 +415,77 @@ class TestClosePostgres:
         mock_db_manager.close.assert_awaited_once()
 
 
+class TestClosePostgresBounded:
+    """_close_postgres must never raise or hang on a broken pool."""
+
+    @staticmethod
+    def _patches(db_manager, registry):
+        return (
+            patch("aegra_api.core.database.db_manager", db_manager),
+            patch("deep_agent.src.personalization.repository._pool_registry", registry),
+            patch(
+                "deep_agent.src.personalization.repository._pool_lock",
+                asyncio.Lock(),
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_stray_cancelled_error_is_contained(self):
+        db_manager = MagicMock()
+        db_manager.engine = MagicMock()
+        db_manager.close = AsyncMock(side_effect=asyncio.CancelledError())
+        pool = AsyncMock()
+        registry = {"postgresql://localhost/test": pool}
+
+        p1, p2, p3 = self._patches(db_manager, registry)
+        with p1, p2, p3:
+            result = await _close_postgres()
+
+        assert result == "ok: personalization"
+        pool.close.assert_awaited_once()
+        assert registry == {}
+
+    @pytest.mark.asyncio
+    async def test_hanging_close_is_bounded(self):
+        async def hang():
+            await asyncio.sleep(3600)
+
+        db_manager = MagicMock()
+        db_manager.engine = MagicMock()
+        db_manager.close = hang
+
+        p1, p2, p3 = self._patches(db_manager, {})
+        with (
+            p1,
+            p2,
+            p3,
+            patch("deep_agent.aegra.shutdown.SHUTDOWN_POSTGRES_TIMEOUT_SECONDS", 0.05),
+        ):
+            result = await asyncio.wait_for(_close_postgres(), timeout=2)
+
+        assert result == "skipped: no pools"
+
+    @pytest.mark.asyncio
+    async def test_real_cancellation_propagates(self):
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.sleep(3600)
+
+        db_manager = MagicMock()
+        db_manager.engine = MagicMock()
+        db_manager.close = hang
+
+        p1, p2, p3 = self._patches(db_manager, {})
+        with p1, p2, p3:
+            task = asyncio.create_task(_close_postgres())
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
 class TestClosePostgresSync:
     def test_skips_when_not_initialized(self):
         mock_db_manager = MagicMock()

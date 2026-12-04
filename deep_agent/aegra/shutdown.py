@@ -52,6 +52,11 @@ SHUTDOWN_GRACE_PERIOD_SECONDS = int(
     os.environ.get("SHUTDOWN_GRACE_PERIOD_SECONDS", "60")
 )
 
+# Upper bound for each Postgres pool close. A pool created on an event loop that
+# has since closed (the atexit path) can otherwise block exit indefinitely.
+SHUTDOWN_POSTGRES_TIMEOUT_SECONDS = float(
+    os.environ.get("SHUTDOWN_POSTGRES_TIMEOUT_SECONDS", "5")
+)
 _TOTAL_BUDGET = SHUTDOWN_DRAIN_SECONDS + SHUTDOWN_LANGFUSE_TIMEOUT_SECONDS
 _HEADROOM = SHUTDOWN_GRACE_PERIOD_SECONDS - _TOTAL_BUDGET
 if _HEADROOM < 5:
@@ -374,6 +379,31 @@ def _close_redis() -> str:
         return f"error: {exc}"
 
 
+async def _close_bounded(close: Any, label: str) -> bool:
+    """Await a pool ``close()`` with a timeout; never raise. True on success.
+
+    psycopg pools surface ``asyncio.CancelledError`` (a ``BaseException``)
+    when their workers belong to a loop that is already gone, which used to
+    escape ``except Exception`` with a traceback. A genuine cancellation of
+    the calling task is re-raised so shutdown can still be cancelled.
+    """
+    try:
+        await asyncio.wait_for(close(), timeout=SHUTDOWN_POSTGRES_TIMEOUT_SECONDS)
+        return True
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise
+        logger.warning("%s close cancelled (pool bound to a closed loop?)", label)
+    except TimeoutError:
+        logger.warning(
+            "%s close timed out after %.1fs", label, SHUTDOWN_POSTGRES_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        logger.warning("%s close failed: %s", label, exc)
+    return False
+
+
 async def _close_postgres() -> str:
     """Close Postgres connection pools (aegra db_manager + personalization)."""
     closed = []
@@ -381,8 +411,8 @@ async def _close_postgres() -> str:
         from aegra_api.core.database import db_manager
 
         if db_manager.engine is not None:
-            await db_manager.close()
-            closed.append("db_manager")
+            if await _close_bounded(db_manager.close, "db_manager"):
+                closed.append("db_manager")
     except Exception as exc:
         logger.warning("db_manager close failed: %s", exc)
 
@@ -392,10 +422,7 @@ async def _close_postgres() -> str:
         async with _pool_lock:
             pool_count = len(_pool_registry)
             for uri, pool in list(_pool_registry.items()):
-                try:
-                    await pool.close()
-                except Exception as exc:
-                    logger.warning("Pool close failed for %s: %s", uri[:40], exc)
+                await _close_bounded(pool.close, f"Pool {uri[:40]}")
             _pool_registry.clear()
             if pool_count:
                 closed.append("personalization")
