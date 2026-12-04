@@ -7,10 +7,40 @@ import pytest
 from deep_agent.aegra import startup
 
 
+@pytest.fixture()
+def _no_real_side_effects():
+    """Stub the startup steps that touch real services or process state.
+
+    Without this, run_startup() opens a real Postgres pool (_init_aegra_db,
+    _resume_interrupted_runs) inside the test's event loop whenever a local
+    Postgres is reachable; cancelling the pool workers at loop teardown can
+    hang the test run. It would also install real signal handlers.
+    """
+    with (
+        patch.object(startup, "_init_ldap", return_value="ok"),
+        patch.object(
+            startup, "_init_aegra_db", new_callable=AsyncMock, return_value="ok"
+        ),
+        patch.object(startup, "_check_mcp_encryption_key"),
+        patch.object(
+            startup,
+            "_resume_interrupted_runs",
+            new_callable=AsyncMock,
+            return_value="ok",
+        ),
+        patch.object(startup, "_setup_mcp_apps_capability", return_value="ok"),
+        patch.object(startup, "_setup_otel", return_value="ok"),
+        patch.object(startup, "_warmup_graph_imports", return_value="ok"),
+        patch.object(startup, "_upgrade_signal_handlers"),
+    ):
+        yield
+
+
 class TestRunStartup:
     def setup_method(self):
         startup._startup_complete = False
 
+    @pytest.mark.usefixtures("_no_real_side_effects")
     async def test_runs_all_steps(self):
         with (
             patch.object(
@@ -36,6 +66,7 @@ class TestRunStartup:
         result = await startup.run_startup()
         assert result["status"] == "already_complete"
 
+    @pytest.mark.usefixtures("_no_real_side_effects")
     async def test_not_ready_when_database_fails(self):
         with (
             patch.object(
@@ -233,6 +264,12 @@ class TestSetupMcpAppsCapability:
 class TestWarmupGraphImports:
     def test_ok(self):
         """All graph dependency imports succeed and return 'ok'."""
+        # Patch targets below are dotted paths; make sure the modules are
+        # imported so the test does not depend on test order.
+        import deep_agent.src.infrastructure.async_tasks  # noqa: F401
+        import deep_agent.src.infrastructure.backend  # noqa: F401
+        import deep_agent.src.infrastructure.middleware  # noqa: F401
+
         with (
             patch.dict("sys.modules", {"deepagents": MagicMock()}),
             patch(
@@ -296,6 +333,7 @@ class TestWarmupGraphImports:
             result = startup._warmup_graph_imports()
         assert result.startswith("warning:")
 
+    @pytest.mark.usefixtures("_no_real_side_effects")
     async def test_called_during_run_startup(self):
         """Verify graph_warmup is included in run_startup results."""
         startup._startup_complete = False
