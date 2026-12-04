@@ -44,8 +44,15 @@ class TemporalConfig:
 
     @property
     def namespace(self) -> str:
-        """Temporal namespace for this agent's workflows."""
-        return os.environ.get("TEMPORAL_NAMESPACE", "default")
+        """Temporal namespace scoped to this agent.
+
+        Defaults to ``{org}-{agent}`` (e.g. ``aurora-local-agent``).
+        Override with ``TEMPORAL_NAMESPACE`` for custom naming.
+        """
+        explicit = os.environ.get("TEMPORAL_NAMESPACE", "")
+        if explicit:
+            return explicit
+        return f"{self.agent_org}-{self.agent_name}"
 
     @property
     def task_queue(self) -> str:

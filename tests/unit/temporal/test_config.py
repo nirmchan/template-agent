@@ -84,16 +84,30 @@ class TestTemporalConfig:
             cfg = TemporalConfig()
             assert cfg.host == ""
 
-    def test_namespace_default(self):
+    def test_namespace_derived_from_org_agent(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TEMPORAL_NAMESPACE", None)
+            os.environ.pop("TEMPORAL_AGENT_ORG", None)
+            os.environ.pop("TEMPORAL_AGENT_NAME", None)
+            os.environ.pop("DEPLOYED_AGENT_ORG", None)
+            os.environ.pop("DEPLOYED_AGENT_NAME", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "default"
+            assert cfg.namespace == "-local-agent"
 
-    def test_namespace_from_env(self):
-        with patch.dict(os.environ, {"TEMPORAL_NAMESPACE": "my-ns"}, clear=False):
+    def test_namespace_from_env_vars(self):
+        with patch.dict(
+            os.environ,
+            {"TEMPORAL_AGENT_ORG": "acme", "TEMPORAL_AGENT_NAME": "sales-agent"},
+            clear=False,
+        ):
+            os.environ.pop("TEMPORAL_NAMESPACE", None)
             cfg = TemporalConfig()
-            assert cfg.namespace == "my-ns"
+            assert cfg.namespace == "acme-sales-agent"
+
+    def test_namespace_explicit_override(self):
+        with patch.dict(os.environ, {"TEMPORAL_NAMESPACE": "custom-ns"}, clear=False):
+            cfg = TemporalConfig()
+            assert cfg.namespace == "custom-ns"
 
     def test_task_queue_derived_from_agent(self):
         env = {"TEMPORAL_AGENT_ORG": "aurora", "TEMPORAL_AGENT_NAME": "dva-test"}
